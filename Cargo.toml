@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+alacritty_terminal = "0.26.0"
 anyhow = "1.0.105"
-features = "0.10.0"
 gpui = "0.2.2"
 log = "0.4.35"
 russh = "0.65.4"

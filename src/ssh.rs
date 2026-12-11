@@ -44,6 +44,12 @@ pub enum SshEvent {
     Error(String),
 }
 
+#[derive(Clone, Debug)]
+pub enum SshInput {
+    Data(Vec<u8>),
+    Resize { cols: u16, lines: u16 },
+}
+
 struct Handler {
     known_hosts_path: PathBuf,
     host: String,
@@ -70,7 +76,12 @@ impl client::Handler for Handler {
         };
 
         let status = if let Some(key) = key_to_check {
-            match keys::known_hosts::check_known_hosts_path(&self.host, self.port, key, &self.known_hosts_path) {
+            match keys::known_hosts::check_known_hosts_path(
+                &self.host,
+                self.port,
+                key,
+                &self.known_hosts_path,
+            ) {
                 Ok(true) => return Ok(true),
                 Ok(false) => HostKeyStatus::NewHost,
                 Err(keys::Error::KeyChanged { .. }) => HostKeyStatus::KeyChanged,
@@ -119,9 +130,16 @@ pub struct SshParams {
     pub password: Option<String>,
     pub private_key_path: Option<PathBuf>,
     pub private_key_passphrase: Option<String>,
+
+    pub columns: u32,
+    pub lines: u32,
 }
 
-async fn run_ssh(params: SshParams, tx: tokio::sync::mpsc::Sender<SshEvent>) -> anyhow::Result<()> {
+async fn run_ssh(
+    params: SshParams,
+    tx: mpsc::Sender<SshEvent>,
+    stdin_rx: &mut mpsc::UnboundedReceiver<SshInput>,
+) -> anyhow::Result<()> {
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(15)),
         keepalive_max: 3,
@@ -197,8 +215,6 @@ async fn run_ssh(params: SshParams, tx: tokio::sync::mpsc::Sender<SshEvent>) -> 
                     instructions,
                     prompts,
                 } => {
-                    println!("{name} - {instructions} - {:?}", prompts);
-
                     let response = if prompts.is_empty() {
                         vec![]
                     } else {
@@ -242,7 +258,7 @@ async fn run_ssh(params: SshParams, tx: tokio::sync::mpsc::Sender<SshEvent>) -> 
     let mut channel = handle.channel_open_session().await?;
 
     channel
-        .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+        .request_pty(true, "xterm-256color", params.columns, params.lines, 0, 0, &[])
         .await?;
     channel.request_shell(true).await?;
 
@@ -250,7 +266,7 @@ async fn run_ssh(params: SshParams, tx: tokio::sync::mpsc::Sender<SshEvent>) -> 
         tokio::select! {
             _ = tx.closed() => break,
             msg = channel.wait() => {
-                let Some(msg) = msg else {break};
+                let Some(msg) = msg else { break };
                 match msg {
                     ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
                         if tx.send(SshEvent::Output(data)).await.is_err() {
@@ -272,8 +288,23 @@ async fn run_ssh(params: SshParams, tx: tokio::sync::mpsc::Sender<SshEvent>) -> 
                             })
                             .await;
                     }
-                    ChannelMsg::Close => break,
+                    ChannelMsg::Close | ChannelMsg::Eof => break,
                     _ => {}
+                }
+            }
+            input = stdin_rx.recv() => {
+                match input {
+                    Some(SshInput::Data(bytes)) => {
+                        if let Err(err) = channel.data_bytes(bytes).await {
+                            log::warn!("Не удалось отправить данные на сервер: {}", err);
+                        }
+                    }
+                    Some(SshInput::Resize { cols, lines }) => {
+                        if let Err(err) = channel.window_change(cols as u32, lines as u32, 0, 0).await {
+                            log::warn!("Не удалось сделать резайз терминала: {}", err);
+                        }
+                    }
+                    None => break,
                 }
             }
         }
@@ -284,10 +315,15 @@ async fn run_ssh(params: SshParams, tx: tokio::sync::mpsc::Sender<SshEvent>) -> 
     Ok(())
 }
 
-pub fn spawn_session(params: SshParams, tx: mpsc::Sender<SshEvent>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        if let Err(err) = run_ssh(params, tx.clone()).await {
+pub fn spawn_session(
+    params: SshParams,
+    tx: mpsc::Sender<SshEvent>,
+) -> (tokio::task::JoinHandle<()>, mpsc::UnboundedSender<SshInput>) {
+    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        if let Err(err) = run_ssh(params, tx.clone(), &mut stdin_rx).await {
             let _ = tx.send(SshEvent::Error(format!("{err:#}"))).await;
         }
-    })
+    });
+    (task, stdin_tx)
 }
