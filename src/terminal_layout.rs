@@ -1,5 +1,10 @@
+use std::sync::Arc;
+
 use alacritty_terminal::{
-    term::{self, cell::Flags},
+    term::{
+        self,
+        cell::Flags,
+    },
     vte::ansi::{Color, CursorShape, Rgb},
 };
 use gpui::px;
@@ -154,21 +159,24 @@ impl CellStyle {
     }
 }
 
-pub struct CursorLayout {
+struct LayoutLine {
+    origin: gpui::Point<gpui::Pixels>,
+    shaped: gpui::ShapedLine,
+}
+
+struct CursorLayout {
     bounds: gpui::Bounds<gpui::Pixels>,
     color: gpui::Hsla,
     shape: CursorShape,
-    glyph: Option<(gpui::SharedString, CellStyle)>,
+    glyph: Option<gpui::ShapedLine>,
 }
 
 pub struct TermLayout {
     bg: gpui::Hsla,
     rects: Vec<(gpui::Bounds<gpui::Pixels>, gpui::Hsla)>,
-    lines: Vec<(gpui::Point<gpui::Pixels>, gpui::ShapedLine)>,
+    lines: Vec<LayoutLine>,
     cursor: Option<CursorLayout>,
     line_height: gpui::Pixels,
-    font_size: gpui::Pixels,
-    font: gpui::Font,
 }
 
 pub fn build_layout(
@@ -177,7 +185,14 @@ pub fn build_layout(
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) -> TermLayout {
-    let font = gpui::font("JetBrains Mono");
+    let mut font = gpui::font("JetBrains Mono");
+    font.features = gpui::FontFeatures(Arc::new(vec![
+        ("liga".to_string(), 0),
+        ("calt".to_string(), 0),
+        ("dlig".to_string(), 0),
+        ("clig".to_string(), 0),
+        ("kern".to_string(), 0),
+    ]));
     let font_size = px(14.0);
     let text_system = window.text_system();
     let font_id = text_system.resolve_font(&font);
@@ -200,14 +215,11 @@ pub fn build_layout(
             lines: vec![],
             cursor: None,
             line_height,
-            font_size,
-            font: font.clone(),
         };
     };
 
     let content = term.renderable_content();
     let colors = content.colors;
-    let cursor = content.cursor;
 
     let mut grid = vec![Vec::with_capacity(cols); lines];
     for i_cell in content.display_iter {
@@ -221,21 +233,17 @@ pub fn build_layout(
     let mut shaped_lines = Vec::with_capacity(lines);
 
     for (row_ind, cells) in grid.iter().enumerate() {
-        let y = bounds.origin.y + line_height * row_ind as f32;
-
         let mut text = String::new();
-
-        let mut runs: Vec<gpui::TextRun> = Vec::new();
-        let mut run_start = 0usize;
+        let mut text_start = 0usize;
 
         let mut current_bg: Option<Rgb> = None;
         let mut current_style: Option<CellStyle> = None;
-        let mut bath_start = 0usize;
+        let mut batch_start = 0usize;
 
         for (col_ind, cell) in cells.iter().enumerate() {
             let (cell_style, cell_bg) = CellStyle::new_style(cell, colors);
 
-            // Батчим фон: соседние ячейки одного цвета -> один rect.
+            // Батчим фон: соседние ячейки одного цвета -> один rect
             if current_bg != Some(cell_bg) {
                 if let Some(color) = current_bg
                     && color != DEFAULT_BG
@@ -243,7 +251,7 @@ pub fn build_layout(
                     rects.push((
                         cell_rect(
                             bounds,
-                            bath_start,
+                            batch_start,
                             col_ind,
                             row_ind,
                             cell_width,
@@ -253,23 +261,42 @@ pub fn build_layout(
                     ));
                 }
                 current_bg = Some(cell_bg);
-                bath_start = col_ind;
+                batch_start = col_ind;
             }
 
-            if cell
+            let spacer = cell
                 .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
-                continue;
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+            let blank = cell.c == ' '
+                && cell.zerowidth().is_none()
+                && !cell.flags.intersects(Flags::UNDERLINE | Flags::STRIKEOUT);
+
+            // Батчим shaped_lines по стилю и непрерывным последовательностям видимых символов
+            if current_style != Some(cell_style) || blank || spacer {
+                if let Some(prev) = current_style
+                    && !text.is_empty()
+                {
+                    let origin = gpui::point(
+                        bounds.origin.x + cell_width * text_start as f32,
+                        bounds.origin.y + line_height * row_ind as f32,
+                    );
+                    let run = make_run(&prev, text.len(), &font);
+                    let shaped = text_system.shape_line(
+                        std::mem::take(&mut text).into(),
+                        font_size,
+                        &[run],
+                        Some(cell_width),
+                    );
+                    shaped_lines.push(LayoutLine { origin, shaped });
+                }
+
+                current_style = Some(cell_style);
+                text_start = col_ind;
             }
 
-            // Батчим text-run по стилю (без bg).
-            if current_style != Some(cell_style) {
-                if let Some(prev) = current_style {
-                    runs.push(make_run(&prev, text.len() - run_start, &font));
-                }
-                current_style = Some(cell_style);
-                run_start = text.len();
+            if spacer || blank {
+                text_start += 1;
+                continue;
             }
 
             text.push(cell.c);
@@ -278,8 +305,16 @@ pub fn build_layout(
             }
         }
 
-        if let Some(prev) = current_style {
-            runs.push(make_run(&prev, text.len() - run_start, &font));
+        if let Some(prev) = current_style
+            && !text.is_empty()
+        {
+            let origin = gpui::point(
+                bounds.origin.x + cell_width * text_start as f32,
+                bounds.origin.y + line_height * row_ind as f32,
+            );
+            let run = make_run(&prev, text.len(), &font);
+            let shaped = text_system.shape_line(text.into(), font_size, &[run], Some(cell_width));
+            shaped_lines.push(LayoutLine { origin, shaped });
         }
         if let Some(color) = current_bg
             && color != DEFAULT_BG
@@ -287,7 +322,7 @@ pub fn build_layout(
             rects.push((
                 cell_rect(
                     bounds,
-                    bath_start,
+                    batch_start,
                     cells.len(),
                     row_ind,
                     cell_width,
@@ -296,19 +331,16 @@ pub fn build_layout(
                 hsla(color),
             ));
         }
-
-        if !text.is_empty() {
-            let shaped = text_system.shape_line(text.into(), font_size, &runs, None);
-            shaped_lines.push((gpui::point(bounds.origin.x, y), shaped));
-        }
     }
 
+    let cursor = content.cursor;
     let cursor_layout = {
         let (line, col) = (cursor.point.line.0, cursor.point.column.0);
         let visible = content.mode.contains(term::TermMode::SHOW_CURSOR)
             && line >= 0
             && (line as usize) < lines
-            && col < cols && tab.cursor_show;
+            && col < cols
+            && tab.cursor_show;
 
         if visible {
             let cell = grid[line as usize].get(col);
@@ -336,8 +368,14 @@ pub fn build_layout(
                 if let Some(zw) = cell.zerowidth() {
                     s.extend(zw);
                 }
+                
+                let run = make_run(&cs, s.len(), &font);
+                let shaped = window
+                    .text_system()
+                    .shape_line(s.into(), font_size, &[run], Some(cell_width));
 
-                (gpui::SharedString::from(s), cs)
+
+                shaped
             });
             Some(CursorLayout {
                 bounds: b,
@@ -356,8 +394,6 @@ pub fn build_layout(
         lines: shaped_lines,
         cursor: cursor_layout,
         line_height,
-        font_size,
-        font,
     }
 }
 
@@ -371,22 +407,20 @@ pub fn paint_layout(
     for (b, c) in l.rects {
         window.paint_quad(gpui::fill(b, c));
     }
-    for (o, line) in l.lines {
-        if let Err(err) = line.paint(o, l.line_height, window, cx) {
+    for line in l.lines {
+        if let Err(err) = line.shaped.paint(line.origin, l.line_height, window, cx) {
             log::warn!("Ошибка при отрисовке текста терминала: {}", err);
         }
     }
 
     if let Some(cur) = &l.cursor {
-        paint_cursor(cur, &l.font, l.line_height, l.font_size, window, cx);
+        paint_cursor(cur, l.line_height, window, cx);
     }
 }
 
 fn paint_cursor(
     cur: &CursorLayout,
-    font: &gpui::Font,
     line_height: gpui::Pixels,
-    font_size: gpui::Pixels,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
@@ -418,12 +452,7 @@ fn paint_cursor(
         }
         CursorShape::Block => {
             window.paint_quad(gpui::fill(b, cur.color));
-            if let Some((text, cs)) = &cur.glyph {
-                let run = make_run(cs, text.len(), font);
-                let shaped = window
-                    .text_system()
-                    .shape_line(text.clone(), font_size, &[run], None);
-
+            if let Some(shaped) = &cur.glyph {
                 if let Err(err) = shaped.paint(b.origin, line_height, window, cx) {
                     log::warn!(
                         "Ошибка при отрисовке текста под курсором терминала: {}",

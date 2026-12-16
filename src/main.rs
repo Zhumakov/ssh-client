@@ -1,10 +1,13 @@
 mod elems;
+mod keymap;
 mod known_hosts;
 mod ssh;
 mod terminal;
 mod terminal_layout;
 
 use gpui::{prelude::*, *};
+
+use std::io::Write;
 
 use crate::terminal::{TerminalTab, TerminalTabView, ensure_session};
 
@@ -117,6 +120,22 @@ impl Render for WorkspaceView {
 }
 #[tokio::main]
 async fn main() {
+    let mut builder = env_logger::Builder::new();
+
+    builder
+        .filter_level(log::LevelFilter::Warn)
+        .format(|buf, record| {
+            writeln!(
+                buf,
+                "[{}] [{}] {}",
+                buf.timestamp_millis(),
+                record.level(),
+                record.args()
+            )
+        });
+
+    builder.init();
+    
     Application::new().run(|cx: &mut App| {
         cx.text_system()
             .add_fonts(vec![
@@ -135,6 +154,7 @@ async fn main() {
         // Korean: 안녕하세요
         // Emoji: 😀 🚀 ❤️ 🌍
         // ZWJ: 👨‍👩‍👧‍👦
+        
         let workspace = cx.new(|cx| Workspace::new(cx));
 
         let tab_handles: Vec<Entity<TerminalTab>> = workspace
@@ -146,7 +166,9 @@ async fn main() {
 
         let tab_views: Vec<Entity<TerminalTabView>> = tab_handles
             .into_iter()
-            .map(|tab| cx.new(|_| TerminalTabView { tab }))
+            .map(|tab| {
+                cx.new(|cx| TerminalTabView::new(tab, cx))
+            })
             .collect();
 
         let top_bar_view = cx.new(|_| TopBarView {

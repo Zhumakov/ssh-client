@@ -27,7 +27,7 @@ impl TextInput {
         self.chars.iter().collect()
     }
 
-    fn inser_str(&mut self, text: &str) {
+    fn insert_str(&mut self, text: &str) {
         for ch in text.chars() {
             self.chars.insert(self.cursor, ch);
             self.cursor += 1;
@@ -39,7 +39,7 @@ impl TextInput {
 
         if (ks.modifiers.control || ks.modifiers.platform) && ks.key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.inser_str(&text.replace(['\n', '\r'], ""));
+                self.insert_str(&text.replace(['\n', '\r'], ""));
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -69,7 +69,7 @@ impl TextInput {
             "enter" | "escape" | "tab" => return,
             _ => {
                 if let Some(text) = &ks.key_char {
-                    self.inser_str(text);
+                    self.insert_str(text);
                 }
             }
         }

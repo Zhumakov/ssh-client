@@ -11,7 +11,11 @@ use gpui::{
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
-    Workspace, elems::{TextInput, button, modal_shell}, ssh::{HostKeyStatus, SshEvent, SshInput, SshParams, spawn_session}, terminal_layout::{build_layout, paint_layout},
+    Workspace,
+    elems::{TextInput, button, modal_shell},
+    keymap::keystroke_esc_map,
+    ssh::{HostKeyStatus, SshEvent, SshInput, SshParams, spawn_session},
+    terminal_layout::{build_layout, paint_layout},
 };
 
 #[derive(Clone)]
@@ -33,7 +37,7 @@ pub enum TabStatus {
     Connecting,
     Connected,
     Closed,
-    Failed(String),
+    Failed,
 }
 
 struct PromptField {
@@ -174,6 +178,7 @@ impl TerminalTab {
     }
 
     fn input(&mut self, req: SshInput, _cx: &mut Context<Self>) {
+        println!("{:?}", req);
         if let Some(tx) = &self.ssh_tx {
             if let Err(err) = tx.send(req) {
                 log::warn!("Не удалось отправить данные UI -> Ssh: {}", err)
@@ -213,7 +218,10 @@ impl TerminalTab {
                 SshEvent::Connected => {
                     let config = alacritty_terminal::term::Config {
                         scrolling_history: 10_000,
-                        default_cursor_style: CursorStyle { blinking: true, ..Default::default() },
+                        default_cursor_style: CursorStyle {
+                            blinking: true,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     };
                     let (term_events_tx, term_events_rx) = std::sync::mpsc::channel();
@@ -304,7 +312,17 @@ impl TerminalTab {
                     cx.notify();
                 }
                 SshEvent::Error(err) => {
-                    self.finish(TabStatus::Failed(err), cx);
+                    if let Some(term) = &mut self.term
+                        && !matches!(self.status, TabStatus::Closed)
+                    {
+                        let msg_start = "\r\n\x1b[1;31m[Error: ";
+                        let msg_end = "]\x1b[0m\r\n";
+                        self.processor.advance(term, msg_start.as_bytes());
+                        self.processor.advance(term, err.as_bytes());
+                        self.processor.advance(term, msg_end.as_bytes());
+                    }
+
+                    self.finish(TabStatus::Failed, cx);
                     cx.notify();
                 }
             }
@@ -406,10 +424,18 @@ impl TerminalTab {
 }
 
 pub struct TerminalTabView {
-    pub tab: Entity<TerminalTab>,
+    tab: Entity<TerminalTab>,
+    focus_handle: gpui::FocusHandle,
 }
 
 impl TerminalTabView {
+    pub fn new(tab: Entity<TerminalTab>, cx: &mut Context<Self>) -> Self {
+        Self {
+            tab,
+            focus_handle: cx.focus_handle(),
+        }    
+    }
+    
     fn render_verification_modal(&self, req: &VerificationRequest) -> gpui::AnyElement {
         let accept_tab = self.tab.clone();
         let reject_tab = self.tab.clone();
@@ -560,9 +586,44 @@ impl TerminalTabView {
         .into_any_element()
     }
 
-    fn render_terminal(&self) -> impl IntoElement {
+    fn render_terminal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab.clone();
-        gpui::canvas(move |b, w, cx| build_layout(&tab, b, w, cx), paint_layout).size_full()
+        let keydown_tab = self.tab.clone();
+        let view = cx.entity();
+        let focus_handle = self.focus_handle.clone();
+
+        div()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(move |ev, window, cx| {
+                let seq = keydown_tab
+                    .read(cx)
+                    .term
+                    .as_ref()
+                    .and_then(|t| keystroke_esc_map(&ev.keystroke, t.mode()));
+
+                if let Some(seq) = seq {
+                    let bytes = seq.into_owned().into_bytes();
+                    keydown_tab.update(cx, |tab, cx| tab.input(SshInput::Data(bytes), cx));
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+            })
+            .p(px(5.0))
+            .child(
+                gpui::canvas(
+                    move |b, w, cx| build_layout(&tab, b, w, cx),
+                    move |bounds, layout, window, cx| {
+                        window.handle_input(
+                            &focus_handle,
+                            gpui::ElementInputHandler::new(bounds, view.clone()),
+                            cx,
+                        );
+                        paint_layout(bounds, layout, window, cx);
+                    },
+                )
+                .size_full(),
+            )
     }
 }
 
@@ -585,8 +646,94 @@ impl gpui::Render for TerminalTabView {
             .flex_1()
             .flex()
             .flex_col()
-            .child(self.render_terminal())
+            .child(self.render_terminal(cx))
             .children(modal)
+    }
+}
+
+impl gpui::EntityInputHandler for TerminalTabView {
+    fn text_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        _adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut gpui::Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut gpui::Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui::UTF16Selection> {
+        Some(gpui::UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut gpui::Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let bytes = text.as_bytes().to_vec();
+        self.tab.update(cx, |tab, cx| {
+            if !matches!(tab.status, TabStatus::Connected) || tab.pending.is_some() {
+                return;
+            };
+            tab.input(SshInput::Data(bytes), cx);
+        })
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        _new_text: &str,
+        _new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut gpui::Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: gpui::Bounds<gpui::Pixels>,
+        _window: &mut gpui::Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        Some(gpui::Bounds::new(
+            element_bounds.origin,
+            gpui::size(px(0.0), px(18.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<gpui::Pixels>,
+        _window: &mut gpui::Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize>
+    {
+        None
     }
 }
 
