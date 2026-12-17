@@ -760,6 +760,7 @@ pub fn ensure_session(
         private_key_passphrase: None,
         columns: 90,
         lines: 30,
+        known_hosts_path: None,
     };
     let (task, input_tx) = spawn_session(params, tx);
 

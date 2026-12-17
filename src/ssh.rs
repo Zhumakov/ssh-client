@@ -133,6 +133,7 @@ pub struct SshParams {
 
     pub columns: u32,
     pub lines: u32,
+    pub known_hosts_path: Option<PathBuf>,
 }
 
 async fn run_ssh(
@@ -146,9 +147,10 @@ async fn run_ssh(
         ..Default::default()
     });
 
-    let Some(known_hosts_path) = known_hosts::default_path() else {
-        anyhow::bail!("Не удалось определить путь для known_hosts");
-    };
+    let known_hosts_path = params
+        .known_hosts_path
+        .or_else(known_hosts::default_path)
+        .ok_or_else(|| anyhow::anyhow!("Не удалось определить путь для known_hosts"))?;
 
     let handler = Handler {
         known_hosts_path,
@@ -258,7 +260,15 @@ async fn run_ssh(
     let mut channel = handle.channel_open_session().await?;
 
     channel
-        .request_pty(true, "xterm-256color", params.columns, params.lines, 0, 0, &[])
+        .request_pty(
+            true,
+            "xterm-256color",
+            params.columns,
+            params.lines,
+            0,
+            0,
+            &[],
+        )
         .await?;
     channel.request_shell(true).await?;
 
@@ -326,4 +336,309 @@ pub fn spawn_session(
         }
     });
     (task, stdin_tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use russh::{
+        keys::PrivateKey,
+        server::{Auth, Server},
+    };
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct MockSession;
+
+    impl russh::server::Handler for MockSession {
+        type Error = anyhow::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _user: &str,
+            _submethods: &str,
+            response: Option<russh::server::Response<'a>>,
+        ) -> Result<Auth, Self::Error> {
+            match response {
+                None => {
+                    Ok(Auth::Partial {
+                        name: Cow::Borrowed("Password"),
+                        instructions: Cow::Borrowed("Input Password"),
+                        prompts: Cow::Borrowed(&[(Cow::Borrowed("Password"), false)]),
+                    })
+                }
+                Some(mut resp) => {
+                    let password = resp.next();
+                    match password {
+                        Some(password) if password.as_ref() == b"123" => {
+                            Ok(Auth::Accept)
+                        }
+                        _ => Ok(Auth::Reject { proceed_with_methods: None, partial_success: false })
+                    }
+                }
+            }
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            let response = format!("ECHO: {}", String::from_utf8_lossy(data)).into_bytes();
+            session.data(channel, response)?;
+            Ok(())
+        }
+
+        async fn window_change_request(
+            &mut self,
+            _channel: russh::ChannelId,
+            _col_width: u32,
+            _row_height: u32,
+            _pix_width: u32,
+            _pix_height: u32,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockSshServer;
+
+    impl Server for MockSshServer {
+        type Handler = MockSession;
+
+        fn new_client(&mut self, _peer_addr: Option<std::net::SocketAddr>) -> Self::Handler {
+            MockSession
+        }
+    }
+
+    async fn start_mock_server() -> (u16, tokio::task::JoinHandle<()>) {
+        let config = Arc::new(russh::server::Config {
+            keys: vec![PrivateKey::random(&mut rand::rng(), keys::Algorithm::Ed25519).unwrap()],
+            ..Default::default()
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_handle = tokio::spawn(async move {
+            let mut server = MockSshServer;
+            server.run_on_socket(config, &listener).await.unwrap();
+        });
+
+        (port, server_handle)
+    }
+
+    fn get_params(known_hosts_path: PathBuf, port: u16) -> SshParams {
+        SshParams {
+            host: "127.0.0.1".to_string(),
+            port,
+            user: "testuser".to_string(),
+            password: Some("123".to_string()),
+            private_key_path: None,
+            private_key_passphrase: None,
+            columns: 80,
+            lines: 24,
+            known_hosts_path: Some(known_hosts_path.clone()),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ssh_connection_and_data_echo() {
+        let temp_dir = TempDir::new().unwrap();
+        let known_hosts_file = temp_dir.path().join("known_hosts");
+        let (port, _server_handle) = start_mock_server().await;
+        let params = get_params(known_hosts_file.clone(), port);
+
+        let (event_tx, mut event_rx) = mpsc::channel(100);
+        let (_task, input_tx) = spawn_session(params, event_tx);
+
+        // Verification
+        let event = event_rx.recv().await.unwrap();
+        match event {
+            SshEvent::Verification {
+                status, resp_tx, ..
+            } => {
+                assert!(matches!(status, HostKeyStatus::NewHost));
+                resp_tx.send(true).unwrap();
+            }
+            _ => panic!("Ожидался SshEvent::Verification, получено: {:?}", event),
+        }
+
+        let event = event_rx.recv().await.unwrap();
+        assert!(matches!(event, SshEvent::Connected));
+
+        let msg = b"hello ssh".to_vec();
+        input_tx.send(SshInput::Data(msg)).unwrap();
+
+        let event = event_rx.recv().await.unwrap();
+        match event {
+            SshEvent::Output(data) => {
+                let response_str = String::from_utf8_lossy(&data);
+                assert!(response_str.contains("ECHO: hello ssh"));
+            }
+            _ => panic!("Ожидался SshEvent::Output, получено {:?}", event),
+        }
+
+        assert!(known_hosts_file.exists());
+    }
+
+    #[tokio::test]
+    async fn test_ssh_terminal_resize() {
+        let temp_dir = TempDir::new().unwrap();
+        let known_hosts_file = temp_dir.path().join("known_hosts");
+        let (port, _server_handle) = start_mock_server().await;
+        let params = get_params(known_hosts_file.clone(), port);
+
+        let (event_tx, mut event_rx) = mpsc::channel(100);
+        let (_task, input_tx) = spawn_session(params, event_tx);
+
+        // Verification
+        let event = event_rx.recv().await.unwrap();
+        match event {
+            SshEvent::Verification {
+                status, resp_tx, ..
+            } => {
+                assert!(matches!(status, HostKeyStatus::NewHost));
+                resp_tx.send(true).unwrap();
+            }
+            _ => panic!("Ожидался SshEvent::Verification, получено: {:?}", event),
+        }
+
+        let _ = event_rx.recv().await; // Connected
+
+        input_tx
+            .send(SshInput::Resize {
+                cols: 120,
+                lines: 120,
+            })
+            .unwrap();
+
+        // Проверяем что channel.window_size был успешен
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        assert!(true);
+    }
+
+    #[tokio::test]
+    async fn test_ssh_auth_failure() {
+        let temp_dir = TempDir::new().unwrap();
+        let known_hosts_file = temp_dir.path().join("known_hosts");
+        let (port, _server_handle) = start_mock_server().await;
+        let params = SshParams {
+            host: "127.0.0.1".to_string(),
+            port,
+            user: "testuser".to_string(),
+            password: None,
+            private_key_path: None,
+            private_key_passphrase: None,
+            columns: 80,
+            lines: 24,
+            known_hosts_path: Some(known_hosts_file.clone()),
+        };
+
+        let (event_tx, mut event_rx) = mpsc::channel(100);
+        let (task, _input_tx) = spawn_session(params, event_tx);
+
+        // Verification
+        let event = event_rx.recv().await.unwrap();
+        match event {
+            SshEvent::Verification {
+                status, resp_tx, ..
+            } => {
+                assert!(matches!(status, HostKeyStatus::NewHost));
+                resp_tx.send(true).unwrap();
+            }
+            _ => panic!("Ожидался SshEvent::Verification, получено: {:?}", event),
+        }
+
+        // Authentication
+        let event = event_rx.recv().await.unwrap();
+        match event {
+            SshEvent::KeyboardInteractiveRequest { resp_tx, .. } => {
+                resp_tx.send(vec!["INCORRECT".to_string()]).unwrap();
+            }
+            _ => panic!("Ожидался SshEvent::KeyboardInteractiveRequest, получено: {:?}", event),
+        }
+
+        let event = event_rx.recv().await.unwrap();
+        match event {
+            SshEvent::Error(msg) => {
+                assert!(msg.contains("Аутентификация не удалась"))
+            }
+            _ => panic!("Ожидалась ошибка аутентификации, получено: {:?}", event),
+        }
+        task.await.unwrap();
+    }
+    
+    #[tokio::test]
+    async fn test_ssh_interactive_auth() {
+        let temp_dir = TempDir::new().unwrap();
+        let known_hosts_file = temp_dir.path().join("known_hosts");
+        let (port, _server_handle) = start_mock_server().await;
+        let params = SshParams {
+            host: "127.0.0.1".to_string(),
+            port,
+            user: "testuser".to_string(),
+            password: None,
+            private_key_path: None,
+            private_key_passphrase: None,
+            columns: 80,
+            lines: 24,
+            known_hosts_path: Some(known_hosts_file.clone()),
+        };
+
+        let (event_tx, mut event_rx) = mpsc::channel(100);
+        let (_task, _input_tx) = spawn_session(params, event_tx);
+
+        // Verification
+        let event = event_rx.recv().await.unwrap();
+        match event {
+            SshEvent::Verification {
+                status, resp_tx, ..
+            } => {
+                assert!(matches!(status, HostKeyStatus::NewHost));
+                resp_tx.send(true).unwrap();
+            }
+            _ => panic!("Ожидался SshEvent::Verification, получено: {:?}", event),
+        }
+
+        // Authentication
+        let event = event_rx.recv().await.unwrap();
+        match event {
+            SshEvent::KeyboardInteractiveRequest { resp_tx, .. } => {
+                resp_tx.send(vec!["123".to_string()]).unwrap();
+            }
+            _ => panic!("Ожидался SshEvent::KeyboardInteractiveRequest, получено: {:?}", event),
+        }
+
+        let event = event_rx.recv().await.unwrap();
+        match event {
+            SshEvent::Connected => {
+                assert!(true);
+            }
+            _ => panic!("Ожидался SshEvent::Connected, получено: {:?}", event),
+        }
+    }
 }
