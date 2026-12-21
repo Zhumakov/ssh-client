@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
 use alacritty_terminal::{
-    term::{
-        self,
-        cell::Flags,
-    },
+    term::{self, cell::Flags},
     vte::ansi::{Color, CursorShape, Rgb},
 };
 use gpui::px;
@@ -368,12 +365,12 @@ pub fn build_layout(
                 if let Some(zw) = cell.zerowidth() {
                     s.extend(zw);
                 }
-                
-                let run = make_run(&cs, s.len(), &font);
-                let shaped = window
-                    .text_system()
-                    .shape_line(s.into(), font_size, &[run], Some(cell_width));
 
+                let run = make_run(&cs, s.len(), &font);
+                let shaped =
+                    window
+                        .text_system()
+                        .shape_line(s.into(), font_size, &[run], Some(cell_width));
 
                 shaped
             });
@@ -461,5 +458,166 @@ fn paint_cursor(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::{
+        Term,
+        index::{Column, Line},
+    };
+    use gpui::{AppContext, px};
+
+    use crate::terminal::{GpuiEventProxy, TerminalTab};
+
+    #[derive(Clone, Copy)]
+    struct TestTermSize {
+        cols: usize,
+        lines: usize,
+    }
+
+    impl alacritty_terminal::grid::Dimensions for TestTermSize {
+        fn total_lines(&self) -> usize {
+            self.lines
+        }
+
+        fn screen_lines(&self) -> usize {
+            self.lines
+        }
+
+        fn columns(&self) -> usize {
+            self.cols
+        }
+    }
+
+    #[gpui::test]
+    fn test_build_layout_empty(cx: &mut gpui::TestAppContext) {
+        let window_cx = cx.add_empty_window();
+
+        let tab = window_cx.new(|_cx| TerminalTab::new());
+
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(800.0), px(600.0)),
+        };
+
+        let layout = window_cx.update(|window, app| build_layout(&tab, bounds, window, app));
+
+        assert!(layout.rects.is_empty());
+        assert!(layout.lines.is_empty());
+        assert!(layout.cursor.is_none());
+    }
+
+    #[gpui::test]
+    fn test_build_layout_lines(cx: &mut gpui::TestAppContext) {
+        let window_cx = cx.add_empty_window();
+
+        let tab = window_cx.new(|_cx| {
+            let mut tab = TerminalTab::new();
+            let (term_events_tx, _) = std::sync::mpsc::channel();
+
+            let mut term = Term::new(
+                term::Config::default(),
+                &TestTermSize {
+                    cols: 80,
+                    lines: 80,
+                },
+                GpuiEventProxy { term_events_tx },
+            );
+            term.grid_mut()[Line(0)][Column(0)].c = 'h';
+            term.grid_mut()[Line(0)][Column(1)].c = 'i';
+            term.grid_mut()[Line(0)][Column(2)].c = ' ';
+            term.grid_mut()[Line(0)][Column(3)].c = 'w';
+            term.grid_mut()[Line(0)][Column(4)].c = 'e';
+
+            tab.term = Some(term);
+            tab
+        });
+
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(800.0), px(600.0)),
+        };
+
+        let layout = window_cx.update(|window, app| build_layout(&tab, bounds, window, app));
+        assert_eq!(layout.lines.len(), 2);
+        assert!(layout.lines[0].shaped.text == "hi");
+        assert!(layout.lines[1].shaped.text == "we");
+    }
+
+    #[gpui::test]
+    fn test_build_layout_rects(cx: &mut gpui::TestAppContext) {
+        let window_cx = cx.add_empty_window();
+        let first_color = Rgb { r: 255, g: 0, b: 0 };
+        let second_color = Rgb { r: 0, g: 0, b: 255 };
+
+        let tab = window_cx.new(|_cx| {
+            let mut tab = TerminalTab::new();
+            let (term_events_tx, _) = std::sync::mpsc::channel();
+
+            let mut term = Term::new(
+                term::Config::default(),
+                &TestTermSize {
+                    cols: 80,
+                    lines: 80,
+                },
+                GpuiEventProxy { term_events_tx },
+            );
+            term.grid_mut()[Line(0)][Column(0)].bg = Color::Spec(first_color);
+            term.grid_mut()[Line(0)][Column(1)].bg = Color::Spec(first_color);
+            term.grid_mut()[Line(0)][Column(2)].bg = Color::Spec(second_color);
+            term.grid_mut()[Line(0)][Column(3)].bg = Color::Spec(second_color);
+
+            tab.term = Some(term);
+            tab
+        });
+
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(800.0), px(600.0)),
+        };
+
+        let layout = window_cx.update(|window, app| build_layout(&tab, bounds, window, app));
+        assert_eq!(layout.rects.len(), 2);
+        assert!(layout.rects[0].1 == hsla(first_color));
+        assert!(layout.rects[1].1 == hsla(second_color));
+    }
+
+    #[gpui::test]
+    fn test_build_layout_cursor(cx: &mut gpui::TestAppContext) {
+        let window_cx = cx.add_empty_window();
+        let mut cursor_color = None;
+
+        let tab = window_cx.new(|_cx| {
+            let mut tab = TerminalTab::new();
+            tab.cursor_show = true;
+            let (term_events_tx, _) = std::sync::mpsc::channel();
+
+            let mut term = Term::new(
+                term::Config::default(),
+                &TestTermSize {
+                    cols: 80,
+                    lines: 80,
+                },
+                GpuiEventProxy { term_events_tx },
+            );
+            term.grid_mut()[Line(0)][Column(0)].c = 'K';
+
+            cursor_color = term.colors()[258];
+            tab.term = Some(term);
+            tab
+        });
+
+        let bounds = gpui::Bounds {
+            origin: gpui::point(px(0.0), px(0.0)),
+            size: gpui::size(px(800.0), px(600.0)),
+        };
+
+        let layout = window_cx.update(|window, app| build_layout(&tab, bounds, window, app));
+
+        assert!(layout.cursor.is_some());
+        assert!(layout.cursor.as_ref().unwrap().glyph.as_ref().unwrap().text == "K");
     }
 }

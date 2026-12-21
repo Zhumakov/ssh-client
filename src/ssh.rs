@@ -370,20 +370,19 @@ mod tests {
             response: Option<russh::server::Response<'a>>,
         ) -> Result<Auth, Self::Error> {
             match response {
-                None => {
-                    Ok(Auth::Partial {
-                        name: Cow::Borrowed("Password"),
-                        instructions: Cow::Borrowed("Input Password"),
-                        prompts: Cow::Borrowed(&[(Cow::Borrowed("Password"), false)]),
-                    })
-                }
+                None => Ok(Auth::Partial {
+                    name: Cow::Borrowed("Password"),
+                    instructions: Cow::Borrowed("Input Password"),
+                    prompts: Cow::Borrowed(&[(Cow::Borrowed("Password"), false)]),
+                }),
                 Some(mut resp) => {
                     let password = resp.next();
                     match password {
-                        Some(password) if password.as_ref() == b"123" => {
-                            Ok(Auth::Accept)
-                        }
-                        _ => Ok(Auth::Reject { proceed_with_methods: None, partial_success: false })
+                        Some(password) if password.as_ref() == b"123" => Ok(Auth::Accept),
+                        _ => Ok(Auth::Reject {
+                            proceed_with_methods: None,
+                            partial_success: false,
+                        }),
                     }
                 }
             }
@@ -579,7 +578,10 @@ mod tests {
             SshEvent::KeyboardInteractiveRequest { resp_tx, .. } => {
                 resp_tx.send(vec!["INCORRECT".to_string()]).unwrap();
             }
-            _ => panic!("Ожидался SshEvent::KeyboardInteractiveRequest, получено: {:?}", event),
+            _ => panic!(
+                "Ожидался SshEvent::KeyboardInteractiveRequest, получено: {:?}",
+                event
+            ),
         }
 
         let event = event_rx.recv().await.unwrap();
@@ -591,7 +593,7 @@ mod tests {
         }
         task.await.unwrap();
     }
-    
+
     #[tokio::test]
     async fn test_ssh_interactive_auth() {
         let temp_dir = TempDir::new().unwrap();
@@ -630,7 +632,10 @@ mod tests {
             SshEvent::KeyboardInteractiveRequest { resp_tx, .. } => {
                 resp_tx.send(vec!["123".to_string()]).unwrap();
             }
-            _ => panic!("Ожидался SshEvent::KeyboardInteractiveRequest, получено: {:?}", event),
+            _ => panic!(
+                "Ожидался SshEvent::KeyboardInteractiveRequest, получено: {:?}",
+                event
+            ),
         }
 
         let event = event_rx.recv().await.unwrap();

@@ -20,7 +20,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct GpuiEventProxy {
-    term_events_tx: std::sync::mpsc::Sender<Event>,
+    pub term_events_tx: std::sync::mpsc::Sender<Event>,
 }
 impl alacritty_terminal::event::EventListener for GpuiEventProxy {
     fn send_event(&self, event: Event) {
@@ -256,6 +256,7 @@ impl TerminalTab {
                         status,
                         resp_tx,
                     }));
+                    self.status = TabStatus::Connecting;
                     cx.notify();
                 }
                 SshEvent::KeyboardInteractiveRequest {
@@ -278,6 +279,7 @@ impl TerminalTab {
                         fields,
                         resp_tx,
                     }));
+                    self.status = TabStatus::Connecting;
                     cx.notify();
                 }
                 SshEvent::Output(bytes) => {
@@ -433,9 +435,9 @@ impl TerminalTabView {
         Self {
             tab,
             focus_handle: cx.focus_handle(),
-        }    
+        }
     }
-    
+
     fn render_verification_modal(&self, req: &VerificationRequest) -> gpui::AnyElement {
         let accept_tab = self.tab.clone();
         let reject_tab = self.tab.clone();
@@ -731,8 +733,7 @@ impl gpui::EntityInputHandler for TerminalTabView {
         _point: gpui::Point<gpui::Pixels>,
         _window: &mut gpui::Window,
         _cx: &mut Context<Self>,
-    ) -> Option<usize>
-    {
+    ) -> Option<usize> {
         None
     }
 }
@@ -793,4 +794,188 @@ pub fn ensure_session(
             }
         })
         .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use alacritty_terminal::index::{Column, Line};
+    use gpui::VisualContext;
+
+    use super::*;
+
+    fn setup_tab_with_mock_ssh(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<TerminalTab>, mpsc::Receiver<SshInput>) {
+        let (ssh_tx, ssh_rx) = mpsc::channel(100);
+        let (unbounded_tx, mut unbounded_rx) = tokio::sync::mpsc::unbounded_channel::<SshInput>();
+
+        std::thread::spawn(move || {
+            while let Some(msg) = unbounded_rx.blocking_recv() {
+                let _ = ssh_tx.try_send(msg);
+            }
+        });
+        let tab = cx.new(|_cx| {
+            let mut t = TerminalTab::new();
+            t.status = TabStatus::Connecting;
+            t.ssh_tx = Some(unbounded_tx);
+            t
+        });
+
+        (tab, ssh_rx)
+    }
+
+    #[gpui::test]
+    fn test_terminal_tab_apply_events(cx: &mut gpui::TestAppContext) {
+        let tab = cx.new(|_cx| TerminalTab::new());
+        tab.update(cx, |tab, cx| {
+            tab.apply(vec![SshEvent::Connected], cx);
+
+            // Проверяем инициализацию
+            assert!(matches!(tab.status, TabStatus::Connected));
+            assert!(tab.term.is_some());
+            assert!(tab.blink_task.is_some());
+
+            let output = b"hello\r\nworld";
+            tab.apply(vec![SshEvent::Output(output.to_vec().into())], cx);
+
+            // Проверяем корректную обработку вывода
+            let term = tab.term.as_ref().unwrap();
+            assert_eq!(term.grid()[Line(0)][Column(0)].c, 'h');
+            assert_eq!(term.grid()[Line(0)][Column(1)].c, 'e');
+            assert_eq!(term.grid()[Line(1)][Column(0)].c, 'w');
+
+            // Проверяем сброс таймера курсора
+            assert!(tab.cursor_show);
+            assert!(tab.last_output.elapsed().as_millis() < 100);
+        });
+    }
+
+    #[gpui::test]
+    fn test_apply_exit_and_error_events(cx: &mut gpui::TestAppContext) {
+        let tab = cx.new(|_cx| TerminalTab::new());
+        tab.update(cx, |tab, cx| {
+            tab.apply(vec![SshEvent::Connected], cx);
+            tab.apply(vec![SshEvent::ExitStatus(42)], cx);
+            assert!(matches!(tab.status, TabStatus::Closed));
+
+            tab.apply(vec![SshEvent::Connected], cx);
+            tab.apply(vec![SshEvent::Error("Connection refused".into())], cx);
+            assert!(matches!(tab.status, TabStatus::Failed));
+        });
+    }
+
+    #[gpui::test]
+    fn test_verification_request_flow(cx: &mut gpui::TestAppContext) {
+        let tab = cx.new(|_cx| TerminalTab::new());
+        let (resp_tx, _resp_rx) = tokio::sync::oneshot::channel();
+        let verification_event = SshEvent::Verification {
+            host: "127.0.0.1".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:abc".into(),
+            status: crate::ssh::HostKeyStatus::NewHost,
+            resp_tx,
+        };
+
+        tab.update(cx, |tab, cx| {
+            tab.apply(vec![verification_event], cx);
+
+            assert!(matches!(tab.pending, Some(PendingRequest::Verification(_))));
+            assert!(matches!(tab.status, TabStatus::Connecting));
+
+            tab.respond_verification(true, cx);
+
+            assert!(tab.pending.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn test_interactive_request_flow(cx: &mut gpui::TestAppContext) {
+        let tab = cx.new(|_cx| TerminalTab::new());
+        let (resp_tx, _resp_rx) = tokio::sync::oneshot::channel();
+        let interactive_event = SshEvent::KeyboardInteractiveRequest {
+            name: "2FA".into(),
+            instruction: "Enter code".into(),
+            prompts: vec![russh::client::Prompt {
+                prompt: "Code: ".into(),
+                echo: false,
+            }],
+            resp_tx,
+        };
+
+        tab.update(cx, |tab, cx| {
+            tab.apply(vec![interactive_event], cx);
+
+            assert!(matches!(tab.pending, Some(PendingRequest::Interactive(_))));
+            assert!(matches!(tab.status, TabStatus::Connecting));
+
+            tab.cancel_interactive(cx);
+
+            assert!(tab.pending.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn test_resize_triggers_ssh_input(cx: &mut gpui::TestAppContext) {
+        let (tab, mut ssh_rx) = setup_tab_with_mock_ssh(cx);
+
+        tab.update(cx, |tab, cx| {
+            tab.resize(120, 40, cx);
+
+            assert_eq!(tab.term_size.cols, 120);
+            assert_eq!(tab.term_size.lines, 40);
+
+            let _ = std::thread::sleep(Duration::from_millis(300));
+            let ssh_msg = ssh_rx.try_recv().unwrap();
+
+            match ssh_msg {
+                SshInput::Resize { cols, lines } => {
+                    assert_eq!(cols, 120);
+                    assert_eq!(lines, 40);
+                }
+                _ => panic!("Ожидался SshInput::Resize"),
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_view_key_down_sends_data(cx: &mut gpui::TestAppContext) {
+        let (tab, mut ssh_rx) = setup_tab_with_mock_ssh(cx);
+        tab.update(cx, |tab, cx| {
+            tab.apply(vec![SshEvent::Connected], cx);
+        });
+
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| TerminalTabView::new(tab.clone(), cx))
+                })
+            })
+            .unwrap();
+
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut cx).unwrap();
+        let focus_handle = view.read_with(&cx, |view, _| {
+            view.focus_handle.clone()
+        });
+
+        cx.update(|window, _cx| {
+            window.activate_window();
+            window.focus(&focus_handle);
+        });
+
+        // Resize
+        let _ = ssh_rx.try_recv().unwrap();
+
+        cx.simulate_keystrokes("a");
+
+        let ssh_msg = ssh_rx.try_recv().unwrap();
+
+        match ssh_msg {
+            SshInput::Data(data) => {
+                assert_eq!(data, b"a")
+            }
+            _ => panic!("Ожидался SshInput::Data(b\"a\") - {:?}", ssh_msg),
+        }
+    }
 }

@@ -161,6 +161,9 @@ pub fn keystroke_esc_map(keystroke: &Keystroke, mode: &TermMode) -> Option<Cow<'
         if keystroke.modifiers.control {
             modifier_code |= 1 << 2;
         }
+        if keystroke.modifiers.platform {
+            modifier_code |= 1 << 3;
+        }
         modifier_code += 1;
 
         let result = match keystroke.key.as_ref() {
@@ -207,7 +210,7 @@ pub fn keystroke_esc_map(keystroke: &Keystroke, mode: &TermMode) -> Option<Cow<'
         && keystroke.key.len() == 1
     {
         let key = keystroke.key.chars().next().unwrap();
-        
+
         if matches!(key_mod, Modifiers::Alt) {
             return Some(Cow::Owned(format!("\x1b{}", key)));
         } else if keystroke.modifiers.shift {
@@ -221,4 +224,189 @@ pub fn keystroke_esc_map(keystroke: &Keystroke, mode: &TermMode) -> Option<Cow<'
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_keystroke(
+        key: &str,
+        control: bool,
+        alt: bool,
+        shift: bool,
+        platform: bool,
+    ) -> Keystroke {
+        Keystroke {
+            modifiers: gpui::Modifiers {
+                control,
+                alt,
+                shift,
+                platform,
+                function: false,
+            },
+            key: key.to_string(),
+            key_char: None,
+        }
+    }
+
+    fn assert_esc(keystroke: &Keystroke, mode: &TermMode, expected: Option<&str>) {
+        let result = keystroke_esc_map(keystroke, mode);
+        match (result, expected) {
+            (Some(res), Some(exp)) => {
+                assert_eq!(
+                    res.as_ref(),
+                    exp,
+                    "Mismatch for key: '{}' (modifiers: ctrl={}, alt={}, shift={}, platform={})",
+                    keystroke.key,
+                    keystroke.modifiers.control,
+                    keystroke.modifiers.alt,
+                    keystroke.modifiers.shift,
+                    keystroke.modifiers.platform,
+                )
+            }
+            (None, None) => {}
+            (res, exp) => panic!(
+                "Expected {:?}, got {:?} for key: '{}'",
+                exp, res, keystroke.key
+            ),
+        }
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn test_basic_keys() {
+        let mode = TermMode::empty();
+        assert_esc(&make_keystroke("tab", false, false, false, false), &mode, Some("\x09"));
+        assert_esc(&make_keystroke("escape", false, false, false, false), &mode, Some("\x1b"));
+        assert_esc(&make_keystroke("enter", false, false, false, false), &mode, Some("\x0d"));
+        assert_esc(&make_keystroke("enter", false, false, true, false), &mode, Some("\x0a")); // Shift+Enter
+        assert_esc(&make_keystroke("enter", false, true, false, false), &mode, Some("\x1b\x0d")); // Alt+Enter
+        assert_esc(&make_keystroke("backspace", false, false, false, false), &mode, Some("\x7f"));
+        assert_esc(&make_keystroke("space", true, false, false, false), &mode, Some("\x00")); // Ctrl+Space
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn test_cursor_keys_normal_mode() {
+        let mode = TermMode::empty(); // Без APP_CURSOR
+
+        assert_esc(&make_keystroke("up", false, false, false, false), &mode, Some("\x1b[A"));
+        assert_esc(&make_keystroke("down", false, false, false, false), &mode, Some("\x1b[B"));
+        assert_esc(&make_keystroke("right", false, false, false, false), &mode, Some("\x1b[C"));
+        assert_esc(&make_keystroke("left", false, false, false, false), &mode, Some("\x1b[D"));
+        assert_esc(&make_keystroke("home", false, false, false, false), &mode, Some("\x1b[H"));
+        assert_esc(&make_keystroke("end", false, false, false, false), &mode, Some("\x1b[F"));
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn test_cursor_keys_app_cursor_mode() {
+        let mut mode = TermMode::empty();
+        mode.insert(TermMode::APP_CURSOR);
+
+        assert_esc(&make_keystroke("up", false, false, false, false), &mode, Some("\x1bOA"));
+        assert_esc(&make_keystroke("down", false, false, false, false), &mode, Some("\x1bOB"));
+        assert_esc(&make_keystroke("right", false, false, false, false), &mode, Some("\x1bOC"));
+        assert_esc(&make_keystroke("left", false, false, false, false), &mode, Some("\x1bOD"));
+        assert_esc(&make_keystroke("home", false, false, false, false), &mode, Some("\x1bOH"));
+        assert_esc(&make_keystroke("end", false, false, false, false), &mode, Some("\x1bOF"));
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn test_navigation_and_function_keys() {
+        let mode = TermMode::empty();
+
+        // Навигация
+        assert_esc(&make_keystroke("insert", false, false, false, false), &mode, Some("\x1b[2~"));
+        assert_esc(&make_keystroke("delete", false, false, false, false), &mode, Some("\x1b[3~"));
+        assert_esc(&make_keystroke("pageup", false, false, false, false), &mode, Some("\x1b[5~"));
+        assert_esc(&make_keystroke("pagedown", false, false, false, false), &mode, Some("\x1b[6~"));
+
+        // Функциональные клавиши (SS3)
+        assert_esc(&make_keystroke("f1", false, false, false, false), &mode, Some("\x1bOP"));
+        assert_esc(&make_keystroke("f2", false, false, false, false), &mode, Some("\x1bOQ"));
+        assert_esc(&make_keystroke("f3", false, false, false, false), &mode, Some("\x1bOR"));
+        assert_esc(&make_keystroke("f4", false, false, false, false), &mode, Some("\x1bOS"));
+
+        // Функциональные клавиши (CSI)
+        assert_esc(&make_keystroke("f5", false, false, false, false), &mode, Some("\x1b[15~"));
+        assert_esc(&make_keystroke("f12", false, false, false, false), &mode, Some("\x1b[24~"));
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn test_caret_notation() {
+        let mode = TermMode::empty();
+
+        // Ctrl + lowercase
+        assert_esc(&make_keystroke("a", true, false, false, false), &mode, Some("\x01"));
+        assert_esc(&make_keystroke("z", true, false, false, false), &mode, Some("\x1a"));
+
+        // Ctrl + Shift + uppercase (должно давать тот же результат, что и Ctrl + lowercase)
+        assert_esc(&make_keystroke("A", true, false, true, false), &mode, Some("\x01"));
+        assert_esc(&make_keystroke("Z", true, false, true, false), &mode, Some("\x1a"));
+
+        // Специальные символы
+        assert_esc(&make_keystroke("@", true, false, false, false), &mode, Some("\x00"));
+        assert_esc(&make_keystroke("[", true, false, false, false), &mode, Some("\x1b"));
+        assert_esc(&make_keystroke("?", true, false, false, false), &mode, Some("\x7f"));
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn test_modifier_codes_fallback() {
+        let mode = TermMode::empty();
+
+        // Shift + Up (modifier_code: shift=1 -> 1+1=2) -> \x1b[1;2A
+        assert_esc(&make_keystroke("up", false, false, true, false), &mode, Some("\x1b[1;2A"));
+
+        // Ctrl + Alt + F1 (modifier_code: alt=2, ctrl=4 -> 6+1=7) -> \x1b[1;7P
+        assert_esc(&make_keystroke("f1", true, true, false, false), &mode, Some("\x1b[1;7P"));
+
+        // Shift + End (modifier_code: shift=1 -> 1+1=2) -> \x1b[1;2F
+        assert_esc(&make_keystroke("end", false, false, true, false), &mode, Some("\x1b[1;2F"));
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn test_alt_key_non_macos() {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mode = TermMode::empty();
+
+            // Alt + a
+            assert_esc(&make_keystroke("a", false, true, false, false), &mode, Some("\x1ba"));
+
+            // Alt + Shift + A
+            assert_esc(&make_keystroke("A", false, true, true, false), &mode, Some("\x1bA"));
+
+            // Alt + Ctrl + a (должно преобразовать 'a' в caret notation и добавить \x1b)
+            // 'a' (97) - 'a' (97) + 1 = 1 -> \x01. Результат: \x1b\x01
+            assert_esc(&make_keystroke("a", true, true, false, false), &mode, Some("\x1b\x01"));
+        }
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn test_unmapped_keys() {
+         let mode = TermMode::empty();
+
+         // Обычная буква без модификаторов не должна маппиться
+         assert_esc(&make_keystroke("a", false, false, false, false), &mode, None);
+         assert_esc(&make_keystroke("1", false, false, false, false), &mode, None);
+
+         // Неизвестная клавиша
+         assert_esc(&make_keystroke("unknown_key", false, false, false, false), &mode, None);
+     }
+
+    #[test]
+     #[rustfmt::skip]
+     fn test_platform_modifier_fallback() {
+         let mode = TermMode::empty();
+
+         assert_esc(&make_keystroke("f1", false, false, false, true), &mode, Some("\x1b[1;9P"));
+         assert_esc(&make_keystroke("right", false, false, false, true), &mode, Some("\x1b[1;9C"));
+     }
 }
