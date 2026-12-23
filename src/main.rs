@@ -4,6 +4,7 @@ mod known_hosts;
 mod ssh;
 mod terminal;
 mod terminal_layout;
+mod terminal_mouse;
 
 use gpui::{prelude::*, *};
 
@@ -32,7 +33,7 @@ impl Workspace {
             .iter()
             .map(|title| TabInfo {
                 title: SharedString::from(*title),
-                tab: cx.new(|_| TerminalTab::new()),
+                tab: cx.new(|cx| TerminalTab::new(14.0, "JetBrains Mono", cx)),
             })
             .collect();
         Self {
@@ -135,7 +136,7 @@ async fn main() {
         });
 
     builder.init();
-    
+
     Application::new().run(|cx: &mut App| {
         cx.text_system()
             .add_fonts(vec![
@@ -154,7 +155,7 @@ async fn main() {
         // Korean: 안녕하세요
         // Emoji: 😀 🚀 ❤️ 🌍
         // ZWJ: 👨‍👩‍👧‍👦
-        
+
         let workspace = cx.new(|cx| Workspace::new(cx));
 
         let tab_handles: Vec<Entity<TerminalTab>> = workspace
@@ -166,9 +167,7 @@ async fn main() {
 
         let tab_views: Vec<Entity<TerminalTabView>> = tab_handles
             .into_iter()
-            .map(|tab| {
-                cx.new(|cx| TerminalTabView::new(tab, cx))
-            })
+            .map(|tab| cx.new(|cx| TerminalTabView::new(tab, cx)))
             .collect();
 
         let top_bar_view = cx.new(|_| TopBarView {

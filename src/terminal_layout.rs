@@ -1,6 +1,5 @@
-use std::sync::Arc;
-
 use alacritty_terminal::{
+    grid::Dimensions,
     term::{self, cell::Flags},
     vte::ansi::{Color, CursorShape, Rgb},
 };
@@ -8,6 +7,8 @@ use gpui::px;
 
 use crate::terminal::TerminalTab;
 
+const SCROLLBAR_W: f32 = 8.0;
+const MIN_THUMB_H: f32 = 24.0;
 const DEFAULT_FG: Rgb = Rgb {
     r: 0xd0,
     g: 0xd0,
@@ -168,11 +169,19 @@ struct CursorLayout {
     glyph: Option<gpui::ShapedLine>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollbarGeometry {
+    pub track: gpui::Bounds<gpui::Pixels>,
+    pub thumb: gpui::Bounds<gpui::Pixels>,
+}
+
 pub struct TermLayout {
+    tab: gpui::Entity<TerminalTab>,
     bg: gpui::Hsla,
     rects: Vec<(gpui::Bounds<gpui::Pixels>, gpui::Hsla)>,
     lines: Vec<LayoutLine>,
     cursor: Option<CursorLayout>,
+    scrollbar: Option<ScrollbarGeometry>,
     line_height: gpui::Pixels,
 }
 
@@ -182,50 +191,41 @@ pub fn build_layout(
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) -> TermLayout {
-    let mut font = gpui::font("JetBrains Mono");
-    font.features = gpui::FontFeatures(Arc::new(vec![
-        ("liga".to_string(), 0),
-        ("calt".to_string(), 0),
-        ("dlig".to_string(), 0),
-        ("clig".to_string(), 0),
-        ("kern".to_string(), 0),
-    ]));
-    let font_size = px(14.0);
-    let text_system = window.text_system();
-    let font_id = text_system.resolve_font(&font);
+    let sizes = tab_entity.read(cx).term_size;
 
-    let cell_width = text_system
-        .em_advance(font_id, font_size)
-        .unwrap_or(px(8.4));
-    let line_height = font_size * 1.3;
-
-    let cols = (bounds.size.width / cell_width).floor().max(1.0) as usize;
-    let lines = (bounds.size.height / line_height).floor().max(1.0) as usize;
+    let cols = (bounds.size.width / sizes.cell_width).floor().max(1.0) as usize;
+    let lines = (bounds.size.height / sizes.line_height).floor().max(1.0) as usize;
 
     tab_entity.update(cx, |tab, cx| tab.resize(cols, lines, cx));
-
     let tab = tab_entity.read(cx);
+
+    let text_system = window.text_system();
+
     let Some(term) = tab.term.as_ref() else {
         return TermLayout {
+            tab: tab_entity.clone(),
             bg: hsla(DEFAULT_BG),
             rects: vec![],
             lines: vec![],
             cursor: None,
-            line_height,
+            scrollbar: None,
+            line_height: sizes.line_height,
         };
     };
 
     let content = term.renderable_content();
     let colors = content.colors;
+    let display_offset = content.display_offset;
 
     let mut grid = vec![Vec::with_capacity(cols); lines];
     for i_cell in content.display_iter {
-        let l = i_cell.point.line.0;
-        if l >= 0 && (l as usize) < lines {
-            grid[l as usize].push(i_cell.cell);
+        let row = i_cell.point.line.0 + display_offset as i32;
+        if row >= 0 && (row as usize) < lines {
+            grid[row as usize].push(i_cell.cell);
         }
     }
 
+    // TERMINAL
     let mut rects = Vec::new();
     let mut shaped_lines = Vec::with_capacity(lines);
 
@@ -251,8 +251,8 @@ pub fn build_layout(
                             batch_start,
                             col_ind,
                             row_ind,
-                            cell_width,
-                            line_height,
+                            sizes.cell_width,
+                            sizes.line_height,
                         ),
                         hsla(color),
                     ));
@@ -274,15 +274,15 @@ pub fn build_layout(
                     && !text.is_empty()
                 {
                     let origin = gpui::point(
-                        bounds.origin.x + cell_width * text_start as f32,
-                        bounds.origin.y + line_height * row_ind as f32,
+                        bounds.origin.x + sizes.cell_width * text_start as f32,
+                        bounds.origin.y + sizes.line_height * row_ind as f32,
                     );
-                    let run = make_run(&prev, text.len(), &font);
+                    let run = make_run(&prev, text.len(), &tab.font);
                     let shaped = text_system.shape_line(
                         std::mem::take(&mut text).into(),
-                        font_size,
+                        tab.font_size,
                         &[run],
-                        Some(cell_width),
+                        Some(sizes.cell_width),
                     );
                     shaped_lines.push(LayoutLine { origin, shaped });
                 }
@@ -306,11 +306,16 @@ pub fn build_layout(
             && !text.is_empty()
         {
             let origin = gpui::point(
-                bounds.origin.x + cell_width * text_start as f32,
-                bounds.origin.y + line_height * row_ind as f32,
+                bounds.origin.x + sizes.cell_width * text_start as f32,
+                bounds.origin.y + sizes.line_height * row_ind as f32,
             );
-            let run = make_run(&prev, text.len(), &font);
-            let shaped = text_system.shape_line(text.into(), font_size, &[run], Some(cell_width));
+            let run = make_run(&prev, text.len(), &tab.font);
+            let shaped = text_system.shape_line(
+                text.into(),
+                sizes.line_height,
+                &[run],
+                Some(sizes.cell_width),
+            );
             shaped_lines.push(LayoutLine { origin, shaped });
         }
         if let Some(color) = current_bg
@@ -322,18 +327,20 @@ pub fn build_layout(
                     batch_start,
                     cells.len(),
                     row_ind,
-                    cell_width,
-                    line_height,
+                    sizes.cell_width,
+                    sizes.line_height,
                 ),
                 hsla(color),
             ));
         }
     }
 
+    // CURSOR
     let cursor = content.cursor;
     let cursor_layout = {
         let (line, col) = (cursor.point.line.0, cursor.point.column.0);
         let visible = content.mode.contains(term::TermMode::SHOW_CURSOR)
+            && display_offset == 0
             && line >= 0
             && (line as usize) < lines
             && col < cols
@@ -348,8 +355,8 @@ pub fn build_layout(
                 col,
                 col + if wide { 2 } else { 1 },
                 line as usize,
-                cell_width,
-                line_height,
+                sizes.cell_width,
+                sizes.line_height,
             );
             let color = hsla(colors[258].unwrap_or(Rgb {
                 r: 0xff,
@@ -366,11 +373,9 @@ pub fn build_layout(
                     s.extend(zw);
                 }
 
-                let run = make_run(&cs, s.len(), &font);
+                let run = make_run(&cs, s.len(), &tab.font);
                 let shaped =
-                    window
-                        .text_system()
-                        .shape_line(s.into(), font_size, &[run], Some(cell_width));
+                    text_system.shape_line(s.into(), tab.font_size, &[run], Some(sizes.cell_width));
 
                 shaped
             });
@@ -385,12 +390,41 @@ pub fn build_layout(
         }
     };
 
+    let history = term.grid().history_size();
+    let scrollbar = if history > 0 {
+        let track = gpui::Bounds {
+            origin: gpui::point(
+                bounds.origin.x + bounds.size.width - px(SCROLLBAR_W),
+                bounds.origin.y,
+            ),
+            size: gpui::size(px(SCROLLBAR_W), bounds.size.height),
+        };
+        let total = (history + lines) as f32;
+        let thumb_h = (f32::from(track.size.height) * lines as f32 / total)
+            .max(MIN_THUMB_H)
+            .min(f32::from(track.size.height));
+
+        let travel = f32::from(track.size.height) - thumb_h;
+        let frac = (history - display_offset) as f32 / history as f32;
+        Some(ScrollbarGeometry {
+            track,
+            thumb: gpui::Bounds {
+                origin: gpui::point(track.origin.x, track.origin.y + px(travel * frac)),
+                size: gpui::size(px(SCROLLBAR_W), px(thumb_h)),
+            },
+        })
+    } else {
+        None
+    };
+
     TermLayout {
+        tab: tab_entity.clone(),
         bg: hsla(DEFAULT_BG),
         rects,
         lines: shaped_lines,
         cursor: cursor_layout,
-        line_height,
+        scrollbar: scrollbar,
+        line_height: sizes.line_height,
     }
 }
 
@@ -412,6 +446,27 @@ pub fn paint_layout(
 
     if let Some(cur) = &l.cursor {
         paint_cursor(cur, l.line_height, window, cx);
+    }
+
+    if let Some(sb) = l.scrollbar {
+        let tab = l.tab.read(cx);
+        let dragging = tab.scrollbar_drag.is_some();
+        let hovered = tab.scrollbar_hover;
+        let alpha = if dragging {
+            0.55
+        } else if hovered {
+            0.4
+        } else {
+            0.22
+        };
+
+        window.paint_quad(gpui::fill(sb.track, gpui::hsla(0.0, 0.0, 1.0, 0.06)));
+        window.paint_quad(gpui::fill(sb.thumb, gpui::hsla(0.0, 0.0, 1.0, alpha)));
+
+        register_scrollbar_mouse(l.tab.clone(), sb, window);
+    } else if l.tab.read(cx).scrollbar_hover {
+        l.tab
+            .update(cx, |tab, cx| tab.set_scrollbar_hover(false, cx))
     }
 }
 
@@ -461,6 +516,56 @@ fn paint_cursor(
     }
 }
 
+fn register_scrollbar_mouse(
+    tab: gpui::Entity<TerminalTab>,
+    sb: ScrollbarGeometry,
+    window: &mut gpui::Window,
+) {
+    window.on_mouse_event({
+        let tab = tab.clone();
+        move |ev: &gpui::MouseDownEvent, phase, _window, cx| {
+            if phase == gpui::DispatchPhase::Bubble
+                && ev.button == gpui::MouseButton::Left
+                && sb.track.contains(&ev.position)
+            {
+                tab.update(cx, |tab, cx| tab.scrollbar_pressed(&ev.position, sb, cx));
+                cx.stop_propagation();
+            }
+        }
+    });
+
+    window.on_mouse_event({
+        let tab = tab.clone();
+        move |ev: &gpui::MouseMoveEvent, phase, _window, cx| {
+            if phase != gpui::DispatchPhase::Bubble {
+                return;
+            }
+
+            if tab.read(cx).scrollbar_drag.is_some() {
+                if ev.pressed_button == Some(gpui::MouseButton::Left) {
+                    tab.update(cx, |tab, cx| tab.scrollbar_dragged(&ev.position, sb, cx));
+                    cx.stop_propagation();
+                } else {
+                    tab.update(cx, |tab, cx| tab.scrollbar_released(cx));
+                }
+            } else {
+                let hovered = sb.track.contains(&ev.position);
+                if tab.read(cx).scrollbar_hover != hovered {
+                    tab.update(cx, |tab, cx| tab.set_scrollbar_hover(hovered, cx));
+                }
+            }
+        }
+    });
+
+    window.on_mouse_event({
+        move |ev: &gpui::MouseUpEvent, phase, _window, cx| {
+            if phase == gpui::DispatchPhase::Bubble && ev.button == gpui::MouseButton::Left {
+                tab.update(cx, |tab, cx| tab.scrollbar_released(cx));
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,7 +601,7 @@ mod tests {
     fn test_build_layout_empty(cx: &mut gpui::TestAppContext) {
         let window_cx = cx.add_empty_window();
 
-        let tab = window_cx.new(|_cx| TerminalTab::new());
+        let tab = window_cx.new(|cx| TerminalTab::new(14.0, "JetBrains Mono", cx));
 
         let bounds = gpui::Bounds {
             origin: gpui::point(px(0.0), px(0.0)),
@@ -514,8 +619,8 @@ mod tests {
     fn test_build_layout_lines(cx: &mut gpui::TestAppContext) {
         let window_cx = cx.add_empty_window();
 
-        let tab = window_cx.new(|_cx| {
-            let mut tab = TerminalTab::new();
+        let tab = window_cx.new(|cx| {
+            let mut tab = TerminalTab::new(14.0, "JetBrains Mono", cx);
             let (term_events_tx, _) = std::sync::mpsc::channel();
 
             let mut term = Term::new(
@@ -553,8 +658,8 @@ mod tests {
         let first_color = Rgb { r: 255, g: 0, b: 0 };
         let second_color = Rgb { r: 0, g: 0, b: 255 };
 
-        let tab = window_cx.new(|_cx| {
-            let mut tab = TerminalTab::new();
+        let tab = window_cx.new(|cx| {
+            let mut tab = TerminalTab::new(14.0, "JetBrains Mono", cx);
             let (term_events_tx, _) = std::sync::mpsc::channel();
 
             let mut term = Term::new(
@@ -590,8 +695,8 @@ mod tests {
         let window_cx = cx.add_empty_window();
         let mut cursor_color = None;
 
-        let tab = window_cx.new(|_cx| {
-            let mut tab = TerminalTab::new();
+        let tab = window_cx.new(|cx| {
+            let mut tab = TerminalTab::new(14.0, "JetBrains Mono", cx);
             tab.cursor_show = true;
             let (term_events_tx, _) = std::sync::mpsc::channel();
 
