@@ -70,6 +70,7 @@ fn resolve(c: Color, colors: &term::color::Colors) -> Rgb {
     }
 }
 
+/// Создаёт прямоугольник для заданного диапазона клеток терминала
 #[inline]
 fn cell_rect(
     b: gpui::Bounds<gpui::Pixels>,
@@ -88,6 +89,7 @@ fn cell_rect(
     }
 }
 
+/// Создаёт TextRun с необходимыми стилями для рендеринга текста
 fn make_run(cs: &CellStyle, len: usize, font: &gpui::Font) -> gpui::TextRun {
     let mut f = font.clone();
     if cs.bold {
@@ -114,8 +116,10 @@ fn make_run(cs: &CellStyle, len: usize, font: &gpui::Font) -> gpui::TextRun {
     }
 }
 
+/// Структура для хранения стилей клеток терминала
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CellStyle {
+    bg: Rgb,
     fg: Rgb,
     bold: bool,
     italiack: bool,
@@ -124,7 +128,8 @@ struct CellStyle {
 }
 
 impl CellStyle {
-    fn new_style(cell: &term::cell::Cell, colors: &term::color::Colors) -> (Self, Rgb) {
+    /// Возвращает готовую структуру со стилем клетки
+    fn new_style(cell: &term::cell::Cell, colors: &term::color::Colors) -> Self {
         let f = cell.flags;
         let mut fg = resolve(cell.fg, colors);
         let mut bg = resolve(cell.bg, colors);
@@ -144,24 +149,24 @@ impl CellStyle {
             }
         }
 
-        (
-            CellStyle {
-                fg,
-                bold: f.contains(Flags::BOLD),
-                italiack: f.contains(Flags::ITALIC),
-                underline: f.contains(Flags::UNDERLINE),
-                strike: f.contains(Flags::STRIKEOUT),
-            },
+        CellStyle {
             bg,
-        )
+            fg,
+            bold: f.contains(Flags::BOLD),
+            italiack: f.contains(Flags::ITALIC),
+            underline: f.contains(Flags::UNDERLINE),
+            strike: f.contains(Flags::STRIKEOUT),
+        }
     }
 }
 
-struct LayoutLine {
+/// Структура для хранения shaped текста с координатами для его отрисовки
+struct LayoutText {
     origin: gpui::Point<gpui::Pixels>,
     shaped: gpui::ShapedLine,
 }
 
+/// Структура для хранения данных о курсоре для отрисовки
 struct CursorLayout {
     bounds: gpui::Bounds<gpui::Pixels>,
     color: gpui::Hsla,
@@ -169,22 +174,25 @@ struct CursorLayout {
     glyph: Option<gpui::ShapedLine>,
 }
 
+/// Структура для хранения геометрии полосы прокрутки для отрисовки
 #[derive(Debug, Clone, Copy)]
 pub struct ScrollbarGeometry {
     pub track: gpui::Bounds<gpui::Pixels>,
     pub thumb: gpui::Bounds<gpui::Pixels>,
 }
 
+/// Структура для хранения данных терминала для отрисовки
 pub struct TermLayout {
     tab: gpui::Entity<TerminalTab>,
     bg: gpui::Hsla,
     rects: Vec<(gpui::Bounds<gpui::Pixels>, gpui::Hsla)>,
-    lines: Vec<LayoutLine>,
+    lines: Vec<LayoutText>,
     cursor: Option<CursorLayout>,
     scrollbar: Option<ScrollbarGeometry>,
     line_height: gpui::Pixels,
 }
 
+/// Создаёт данные для отрисовки
 pub fn build_layout(
     tab_entity: &gpui::Entity<TerminalTab>,
     bounds: gpui::Bounds<gpui::Pixels>,
@@ -238,10 +246,10 @@ pub fn build_layout(
         let mut batch_start = 0usize;
 
         for (col_ind, cell) in cells.iter().enumerate() {
-            let (cell_style, cell_bg) = CellStyle::new_style(cell, colors);
+            let cell_style = CellStyle::new_style(cell, colors);
 
             // Батчим фон: соседние ячейки одного цвета -> один rect
-            if current_bg != Some(cell_bg) {
+            if current_bg != Some(cell_style.bg) {
                 if let Some(color) = current_bg
                     && color != DEFAULT_BG
                 {
@@ -257,7 +265,7 @@ pub fn build_layout(
                         hsla(color),
                     ));
                 }
-                current_bg = Some(cell_bg);
+                current_bg = Some(cell_style.bg);
                 batch_start = col_ind;
             }
 
@@ -284,7 +292,7 @@ pub fn build_layout(
                         &[run],
                         Some(sizes.cell_width),
                     );
-                    shaped_lines.push(LayoutLine { origin, shaped });
+                    shaped_lines.push(LayoutText { origin, shaped });
                 }
 
                 current_style = Some(cell_style);
@@ -316,7 +324,7 @@ pub fn build_layout(
                 &[run],
                 Some(sizes.cell_width),
             );
-            shaped_lines.push(LayoutLine { origin, shaped });
+            shaped_lines.push(LayoutText { origin, shaped });
         }
         if let Some(color) = current_bg
             && color != DEFAULT_BG
@@ -364,8 +372,9 @@ pub fn build_layout(
                 b: 0xff,
             }));
             let glyph = cell.map(|cell| {
-                let (mut cs, bg) = CellStyle::new_style(cell, colors);
-                cs.fg = bg;
+                let mut cs = CellStyle::new_style(cell, colors);
+                // Инвертируем цвет текста на цвет фона
+                cs.fg = cs.bg;
 
                 let mut s = String::new();
                 s.push(cell.c);
@@ -428,9 +437,11 @@ pub fn build_layout(
     }
 }
 
+// Рисует терминал по TermLayout и регистрирует обработчики для мыши
 pub fn paint_layout(
     bounds: gpui::Bounds<gpui::Pixels>,
     l: TermLayout,
+    focus_handle: &gpui::FocusHandle,
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) {
@@ -442,6 +453,10 @@ pub fn paint_layout(
         if let Err(err) = line.shaped.paint(line.origin, l.line_height, window, cx) {
             log::warn!("Ошибка при отрисовке текста терминала: {}", err);
         }
+    }
+
+    if !l.tab.read(cx).modal_is_open() {
+        register_terminal_mouse(l.tab.clone(), bounds, &focus_handle, window);
     }
 
     if let Some(cur) = &l.cursor {
@@ -470,6 +485,7 @@ pub fn paint_layout(
     }
 }
 
+/// Рисует курсор в окне терминала по CursorLayout
 fn paint_cursor(
     cur: &CursorLayout,
     line_height: gpui::Pixels,
@@ -516,6 +532,7 @@ fn paint_cursor(
     }
 }
 
+/// Регистрирует обработчики действий мыши для скроллбара
 fn register_scrollbar_mouse(
     tab: gpui::Entity<TerminalTab>,
     sb: ScrollbarGeometry,
@@ -562,6 +579,58 @@ fn register_scrollbar_mouse(
             if phase == gpui::DispatchPhase::Bubble && ev.button == gpui::MouseButton::Left {
                 tab.update(cx, |tab, cx| tab.scrollbar_released(cx));
             }
+        }
+    });
+}
+
+/// Регистрирует обработчики действий мыши для терминала
+fn register_terminal_mouse(
+    tab: gpui::Entity<TerminalTab>,
+    bounds: gpui::Bounds<gpui::Pixels>,
+    focus_handle: &gpui::FocusHandle,
+    window: &mut gpui::Window,
+) {
+    window.on_mouse_event({
+        let tab = tab.clone();
+        let focus_handle = focus_handle.clone();
+        move |ev: &gpui::MouseDownEvent, phase, window, cx| {
+            if phase != gpui::DispatchPhase::Bubble || !bounds.contains(&ev.position) {
+                return;
+            }
+            window.focus(&focus_handle);
+            tab.update(cx, |tab, cx| tab.handle_mouse_down(ev, bounds.origin, cx));
+            cx.stop_propagation();
+        }
+    });
+
+    window.on_mouse_event({
+        let tab = tab.clone();
+        move |ev: &gpui::MouseMoveEvent, phase, _window, cx| {
+            if phase != gpui::DispatchPhase::Bubble || !bounds.contains(&ev.position) {
+                return;
+            }
+            tab.update(cx, |tab, cx| tab.handle_mouse_move(ev, bounds.origin, cx))
+        }
+    });
+
+    window.on_mouse_event({
+        let tab = tab.clone();
+        move |ev: &gpui::MouseUpEvent, phase, _window, cx| {
+            if phase != gpui::DispatchPhase::Bubble {
+                return;
+            }
+            tab.update(cx, |tab, cx| tab.handle_mouse_up(ev, bounds.origin, cx));
+        }
+    });
+
+    window.on_mouse_event({
+        let tab = tab.clone();
+        move |ev: &gpui::ScrollWheelEvent, phase, _window, cx| {
+            if phase != gpui::DispatchPhase::Bubble {
+                return;
+            }
+            tab.update(cx, |tab, cx| tab.handle_mouse_wheel(ev, bounds.origin, cx));
+            cx.stop_propagation();
         }
     });
 }

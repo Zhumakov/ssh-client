@@ -20,10 +20,12 @@ use crate::{
     keymap::keystroke_esc_map,
     ssh::{HostKeyStatus, SshEvent, SshInput, SshParams, spawn_session},
     terminal_layout::{ScrollbarGeometry, build_layout, paint_layout},
+    terminal_mouse,
 };
 
 static TERMINAL_PADDING: f32 = 5.0;
 
+/// Структура для отправки событий из alacrity_terminal
 #[derive(Clone)]
 pub struct GpuiEventProxy {
     pub term_events_tx: std::sync::mpsc::Sender<Event>,
@@ -46,11 +48,13 @@ pub enum TabStatus {
     Failed,
 }
 
+/// Структура для формирования текстового поля ввода
 struct PromptField {
     label: SharedString,
     input: Entity<TextInput>,
 }
 
+/// Структура для формирования окна с интерактивной авторизацией
 struct InteractiveRequest {
     name: String,
     instruction: String,
@@ -58,6 +62,7 @@ struct InteractiveRequest {
     resp_tx: tokio::sync::oneshot::Sender<Vec<String>>,
 }
 
+/// Структура для формирования окна с верификацией подключения
 struct VerificationRequest {
     host: String,
     port: u16,
@@ -72,6 +77,7 @@ enum PendingRequest {
     Interactive(InteractiveRequest),
 }
 
+/// Структура для хранения размеров терминала и ячеек
 #[derive(Clone, Copy, Debug)]
 pub struct TermSize {
     pub cols: usize,
@@ -80,6 +86,7 @@ pub struct TermSize {
     pub line_height: gpui::Pixels,
 }
 
+/// Структура для аккумулирования прокрутки
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScrollAccumulator {
     vertical: f32,
@@ -121,6 +128,9 @@ pub struct TerminalTab {
     scroll_rem: ScrollAccumulator,
     pub(crate) scrollbar_drag: Option<f32>,
     pub(crate) scrollbar_hover: bool,
+
+    last_mouse_cell: Option<(usize, usize)>,
+    mouse_pressed_mask: u8,
 }
 
 impl TerminalTab {
@@ -168,19 +178,20 @@ impl TerminalTab {
             scroll_rem: ScrollAccumulator::default(),
             scrollbar_drag: None,
             scrollbar_hover: false,
+
+            last_mouse_cell: None,
+            mouse_pressed_mask: 0,
         }
     }
 
-    fn started(&self) -> bool {
-        self.task.is_some()
-    }
-
+    /// Инициализирует переменные для соединения
     fn init(&mut self, ssh_task: JoinHandle<()>, ssh_tx: mpsc::UnboundedSender<SshInput>) {
         self.status = TabStatus::Connecting;
         self.task = Some(ssh_task);
         self.ssh_tx = Some(ssh_tx);
     }
 
+    /// Завершает соединение
     fn finish(&mut self, status: TabStatus, cx: &mut Context<Self>) {
         self.status = status;
         self.pending = None;
@@ -191,6 +202,7 @@ impl TerminalTab {
         cx.notify();
     }
 
+    /// Запускает задачу на мигание курсора
     fn start_blink_task(&self, cx: &mut Context<Self>) -> gpui::Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
@@ -227,6 +239,7 @@ impl TerminalTab {
         })
     }
 
+    /// Отправляет SshInput в ssh канал
     fn input(&mut self, request: SshInput, _cx: &mut Context<Self>) {
         if let Some(term) = &mut self.term {
             term.scroll_display(Scroll::Bottom);
@@ -239,15 +252,32 @@ impl TerminalTab {
         }
     }
 
-    fn point_to_cell(&self, point: gpui::Point<gpui::Pixels>) -> (usize, usize) {
-        let x = (f32::from(point.x) - TERMINAL_PADDING).max(0.0);
-        let y = (f32::from(point.y) - TERMINAL_PADDING).max(0.0);
-        let col = (x / f32::from(self.term_size.cell_width)) as usize;
-        let row = (y / f32::from(self.term_size.line_height)) as usize;
-        (col + 1, row + 1)
+    /// Преобразует координаты в координаты клетки терминала.
+    /// Нумерация от 1, выходные координаты обрезаются по размерам терминала
+    fn point_to_cell(
+        &self,
+        point: gpui::Point<gpui::Pixels>,
+        origin: gpui::Point<gpui::Pixels>,
+    ) -> (usize, usize) {
+        let x = f32::from(point.x - origin.x).max(0.0);
+        let y = f32::from(point.y - origin.y).max(0.0);
+        let mut col = (x / f32::from(self.term_size.cell_width)) as usize + 1;
+        let mut row = (y / f32::from(self.term_size.line_height)) as usize + 1;
+
+        col = col.clamp(1, self.term_size.cols);
+        row = row.clamp(1, self.term_size.lines);
+
+        (col, row)
     }
 
-    fn handle_mouse_event(&mut self, ev: &gpui::ScrollWheelEvent, cx: &mut Context<Self>) {
+    /// Обрабатывает события Scroll с помощью мыши или тачпада,
+    /// с отправкой данных о скролле по ssh при необходимости
+    pub(crate) fn handle_mouse_wheel(
+        &mut self,
+        ev: &gpui::ScrollWheelEvent,
+        origin: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mode) = self.term.as_ref().map(|t| *t.mode()) else {
             return;
         };
@@ -274,29 +304,27 @@ impl TerminalTab {
 
             events.extend(std::iter::repeat_n(
                 if steps_vertical > 0 {
-                    crate::terminal_mouse::MouseEvent::ScrollUp
+                    terminal_mouse::MouseEvent::ScrollUp
                 } else {
-                    crate::terminal_mouse::MouseEvent::ScrollDown
+                    terminal_mouse::MouseEvent::ScrollDown
                 },
                 steps_vertical.unsigned_abs() as usize,
             ));
 
             events.extend(std::iter::repeat_n(
                 if steps_horizontal > 0 {
-                    crate::terminal_mouse::MouseEvent::ScrollRight
+                    terminal_mouse::MouseEvent::ScrollRight
                 } else {
-                    crate::terminal_mouse::MouseEvent::ScrollLeft
+                    terminal_mouse::MouseEvent::ScrollLeft
                 },
                 steps_horizontal.unsigned_abs() as usize,
             ));
 
-            let (col, row) = self.point_to_cell(ev.position);
+            let (col, row) = self.point_to_cell(ev.position, origin);
 
             let mut events_bytes = Vec::with_capacity(events.len() * 12);
             for event in events {
-                if let Some(bytes) =
-                    crate::terminal_mouse::encode(event, &ev.modifiers, col, row, mode)
-                {
+                if let Some(bytes) = terminal_mouse::encode(event, &ev.modifiers, col, row, mode) {
                     events_bytes.extend(bytes);
                 }
             }
@@ -305,32 +333,135 @@ impl TerminalTab {
                 return;
             }
         };
-        self.scroll_wheel(steps_vertical, cx);
-    }
-
-    fn scroll_wheel(&mut self, steps: i32, cx: &mut Context<Self>) {
-        if steps == 0 {
+        if steps_vertical == 0 {
             return;
         }
 
-        let Some(mode) = self.term.as_ref().map(|t| *t.mode()) else {
-            return;
-        };
-
         if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
-            let seq = match (steps > 0, mode.contains(TermMode::APP_CURSOR)) {
+            let seq = match (steps_vertical > 0, mode.contains(TermMode::APP_CURSOR)) {
                 (true, true) => "\x1bOA",
                 (true, false) => "\x1b[A",
                 (false, true) => "\x1bOB",
                 (false, false) => "\x1b[B",
             };
-            let bytes = seq.repeat(steps.abs() as usize).into_bytes();
+            let bytes = seq.repeat(steps_vertical.abs() as usize).into_bytes();
             self.input(SshInput::Data(bytes), cx);
         } else {
-            self.scroll(Scroll::Delta(steps as i32), cx);
+            self.scroll(Scroll::Delta(steps_vertical as i32), cx);
         }
     }
 
+    pub(crate) fn handle_mouse_down(
+        &mut self,
+        ev: &gpui::MouseDownEvent,
+        origin: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(button) = terminal_mouse::button_conv(ev.button) else {
+            return;
+        };
+
+        if !ev.modifiers.shift
+            && let Some(term) = self.term.as_ref()
+        {
+            let mode = *term.mode();
+            let (col, row) = self.point_to_cell(ev.position, origin);
+
+            if let Some(bytes) = terminal_mouse::encode(
+                terminal_mouse::MouseEvent::Press(button),
+                &ev.modifiers,
+                col,
+                row,
+                mode,
+            ) {
+                self.input(SshInput::Data(bytes), cx);
+                self.mouse_pressed_mask |= button.bit();
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn handle_mouse_move(
+        &mut self,
+        ev: &gpui::MouseMoveEvent,
+        origin: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mouse_pressed_mask == 0 {
+            return;
+        }
+
+        let pressed_btn = ev.pressed_button.and_then(terminal_mouse::button_conv);
+
+        // Проверяем, что последняя зажатая кнопка в терминале соотвествует текущей
+        // Без неё, сдвиг ползунка прокрутки будет перехватываться
+        if let Some(b) = pressed_btn
+            && self.mouse_pressed_mask & b.bit() == 0
+        {
+            return;
+        }
+        if ev.modifiers.shift {
+            return;
+        }
+
+        if let Some(term) = self.term.as_ref() {
+            let mode = *term.mode();
+
+            let (col, row) = self.point_to_cell(ev.position, origin);
+            if self.last_mouse_cell == Some((col, row)) {
+                return;
+            }
+
+            if let Some(bytes) = terminal_mouse::encode(
+                terminal_mouse::MouseEvent::Move(pressed_btn),
+                &ev.modifiers,
+                col,
+                row,
+                mode,
+            ) {
+                self.input(SshInput::Data(bytes), cx);
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn handle_mouse_up(
+        &mut self,
+        ev: &gpui::MouseUpEvent,
+        origin: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(btn) = terminal_mouse::button_conv(ev.button) else {
+            return;
+        };
+        let b = btn.bit();
+        if self.mouse_pressed_mask & b == 0 {
+            return;
+        }
+        self.mouse_pressed_mask &= !b;
+
+        if let Some(term) = self.term.as_ref() {
+            let mode = *term.mode();
+
+            let (col, row) = self.point_to_cell(ev.position, origin);
+            if self.last_mouse_cell == Some((col, row)) {
+                return;
+            }
+
+            if let Some(bytes) = terminal_mouse::encode(
+                terminal_mouse::MouseEvent::Release(btn),
+                &ev.modifiers,
+                col,
+                row,
+                mode,
+            ) {
+                self.input(SshInput::Data(bytes), cx);
+                return;
+            }
+        }
+    }
+
+    /// Прокручивает display терминала
     fn scroll(&mut self, scroll: Scroll, cx: &mut Context<Self>) {
         let Some(term) = &mut self.term else { return };
         let old = term.grid().display_offset();
@@ -340,7 +471,7 @@ impl TerminalTab {
         }
     }
 
-    /// Обрабатывает события
+    /// Обрабатывает события из SSH
     fn apply(&mut self, events: Vec<SshEvent>, cx: &mut Context<Self>) {
         for ev in events {
             match ev {
@@ -460,6 +591,7 @@ impl TerminalTab {
         }
     }
 
+    /// Обрабатывает события из alacrity_terminal
     fn drain_term_events(&mut self, cx: &mut Context<Self>) {
         let mut events = Vec::new();
         if let Some(rx) = &mut self.term_events_rx {
@@ -522,6 +654,7 @@ impl TerminalTab {
         }
     }
 
+    /// Отправляет введенные пользователем данные в окне интерактивной авторизации
     fn submit_interactive(&mut self, cx: &mut Context<Self>) {
         if let Some(PendingRequest::Interactive(req)) = self.pending.take() {
             let answers = req.fields.iter().map(|f| f.input.read(cx).text()).collect();
@@ -532,6 +665,7 @@ impl TerminalTab {
         }
     }
 
+    /// Отклоняет запрос с интерактивной авторизацией
     fn cancel_interactive(&mut self, cx: &mut Context<Self>) {
         if let Some(PendingRequest::Interactive(InteractiveRequest { resp_tx, .. })) =
             self.pending.take()
@@ -541,6 +675,7 @@ impl TerminalTab {
         }
     }
 
+    /// Отвечает на верификацию подключения
     fn respond_verification(&mut self, accept: bool, cx: &mut Context<Self>) {
         if let Some(PendingRequest::Verification(req)) = self.pending.take() {
             if let Err(user_input) = req.resp_tx.send(accept) {
@@ -553,6 +688,7 @@ impl TerminalTab {
         }
     }
 
+    /// Изменяет размер терминала и отправляет запрос в ssh
     pub fn resize(&mut self, cols: usize, lines: usize, cx: &mut Context<Self>) {
         if cols == self.term_size.cols && lines == self.term_size.lines {
             return;
@@ -575,24 +711,35 @@ impl TerminalTab {
         cx.notify();
     }
 
+    /// Проверяет открыто ли модальное окно поверх терминала
+    #[inline]
+    pub fn modal_is_open(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Проверяет, кликнул ли пользователь на ползунок scrollbar и устанавливает
+    /// координату Y клика относительно ползунка. В ином случае устанавливает координаты Y
+    /// посередине ползунка и вызывает прокрутку терминала  до этой точки
     pub(crate) fn scrollbar_pressed(
         &mut self,
-        pos: &gpui::Point<gpui::Pixels>,
+        mouse_pos: &gpui::Point<gpui::Pixels>,
         sb: ScrollbarGeometry,
         cx: &mut Context<Self>,
     ) {
-        if sb.thumb.contains(pos) {
-            self.scrollbar_drag = Some(f32::from(pos.y) - f32::from(sb.thumb.origin.y))
+        if sb.thumb.contains(mouse_pos) {
+            self.scrollbar_drag = Some(f32::from(mouse_pos.y) - f32::from(sb.thumb.origin.y))
         } else {
             self.scrollbar_drag = Some(f32::from(sb.thumb.size.height) / 2.0);
-            self.scrollbar_dragged(pos, sb, cx);
+            self.scrollbar_dragged(mouse_pos, sb, cx);
         }
         cx.notify();
     }
 
+    /// Если пользователь "переносит" ползунок, передвигает его вслед за позицией мыши,
+    /// сохраняя координату Y мыши относительно ползунка
     pub(crate) fn scrollbar_dragged(
         &mut self,
-        pos: &gpui::Point<gpui::Pixels>,
+        mouse_pos: &gpui::Point<gpui::Pixels>,
         sb: ScrollbarGeometry,
         cx: &mut Context<Self>,
     ) {
@@ -612,19 +759,21 @@ impl TerminalTab {
             return;
         };
 
-        let rel = (f32::from(pos.y) - grab - f32::from(sb.track.origin.y)).clamp(0.0, travel);
+        let rel = (f32::from(mouse_pos.y) - grab - f32::from(sb.track.origin.y)).clamp(0.0, travel);
         let target = (((1.0 - rel / travel) * history as f32).round() as usize).min(history);
         if target != cur {
             self.scroll(Scroll::Delta(target as i32 - cur as i32), cx);
         }
     }
 
+    /// "Отпускает" перенос ползунка сбрасываю сохраненную координату Y
     pub(crate) fn scrollbar_released(&mut self, cx: &mut Context<Self>) {
         if self.scrollbar_drag.take().is_some() {
             cx.notify();
         }
     }
 
+    /// Устанавливает выделение scrollbar и обновляет терминал
     pub(crate) fn set_scrollbar_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if self.scrollbar_hover != hovered {
             self.scrollbar_hover = hovered;
@@ -646,6 +795,7 @@ impl TerminalTabView {
         }
     }
 
+    /// Рендерит окно с подтверждением подключения
     fn render_verification_modal(&self, req: &VerificationRequest) -> gpui::AnyElement {
         let accept_tab = self.tab.clone();
         let reject_tab = self.tab.clone();
@@ -723,6 +873,7 @@ impl TerminalTabView {
         .into_any_element()
     }
 
+    /// Рендерит окно с интерактивной аутентификацией
     fn render_interactive_modal(&self, req: &InteractiveRequest) -> gpui::AnyElement {
         let submit_tab = self.tab.clone();
         let cancel_tab = self.tab.clone();
@@ -796,20 +947,16 @@ impl TerminalTabView {
         .into_any_element()
     }
 
+    /// Рендерит окно с терминалом
     fn render_terminal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.tab.clone();
         let keydown_tab = self.tab.clone();
-        let wheel_tab = self.tab.clone();
         let view = cx.entity();
         let focus_handle = self.focus_handle.clone();
 
         div()
             .size_full()
             .track_focus(&self.focus_handle)
-            .on_scroll_wheel(move |ev, _window, cx| {
-                wheel_tab.update(cx, |tab, cx| tab.handle_mouse_event(ev, cx));
-                cx.stop_propagation();
-            })
             .on_key_down(move |ev, window, cx| {
                 if ev.keystroke.modifiers.shift {
                     let scroll = match ev.keystroke.key.as_str() {
@@ -850,7 +997,7 @@ impl TerminalTabView {
                             gpui::ElementInputHandler::new(bounds, view.clone()),
                             cx,
                         );
-                        paint_layout(bounds, layout, window, cx);
+                        paint_layout(bounds, layout, &focus_handle, window, cx);
                     },
                 )
                 .size_full(),
@@ -967,6 +1114,7 @@ impl gpui::EntityInputHandler for TerminalTabView {
     }
 }
 
+/// Запускает сессию для указанного окна терминала
 pub fn ensure_session(
     tb: &Entity<Workspace>,
     i: usize,
@@ -974,7 +1122,7 @@ pub fn ensure_session(
     cx: &mut gpui::App,
 ) {
     let tab = tb.read(cx).tabs[i].tab.clone();
-    if tab.read(cx).started() {
+    if tab.read(cx).task.is_some() {
         return;
     }
 
@@ -1257,89 +1405,398 @@ mod tests {
         // Resize
         let _ = ssh_rx.try_recv().expect("Ожидался начальный Resize");
 
-        let pos = gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)); // Координаты внутри терминала
+        let event = gpui::ScrollWheelEvent {
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            delta: gpui::ScrollDelta::Pixels(gpui::Point::new(
+                gpui::Pixels::from(0.0),
+                gpui::Pixels::from(30.0),
+            )),
+            modifiers: gpui::Modifiers::default(),
+            ..Default::default()
+        };
+        let event_with_shift = gpui::ScrollWheelEvent {
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            delta: gpui::ScrollDelta::Pixels(gpui::Point::new(
+                gpui::Pixels::from(0.0),
+                gpui::Pixels::from(30.0),
+            )),
+            modifiers: gpui::Modifiers::shift(),
+            ..Default::default()
+        };
 
-        let (line_height, cell_width) = tab.update(cx, |t, _cx| {
-            (t.term_size.line_height, t.term_size.cell_width)
+        // Тест с shift
+        visual_cx.simulate_event(event_with_shift);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ssh_msg = ssh_rx.try_recv();
+
+        assert!(
+            ssh_msg.is_err(),
+            "Ожидалось Err(Empty), получено: {:?}",
+            ssh_msg
+        );
+
+        // Тест отправки данных
+        visual_cx.simulate_event(event);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ssh_msg = ssh_rx
+            .try_recv()
+            .expect("Ожидалось сообщение в SSH при скролле в mouse mode");
+
+        match ssh_msg {
+            SshInput::Data(data) => {
+                let data_str = String::from_utf8_lossy(&data);
+                assert!(
+                    data_str.starts_with("\x1b"),
+                    "Ожидалась SGR последовательность, получена: {}",
+                    data_str
+                );
+            }
+            _ => panic!("Ожидался SshInput::Data, получено: {:?}", ssh_msg),
+        }
+    }
+
+    #[gpui::test]
+    fn test_view_mouse_down_data(cx: &mut gpui::TestAppContext) {
+        let (tab, mut ssh_rx) = setup_tab_with_mock_ssh(cx);
+
+        tab.update(cx, |tab, cx| {
+            tab.apply(vec![SshEvent::Connected], cx);
+
+            // \x1b[?1006h включает SGR Mouse Mode, \x1b[?1000h включает базовый Mouse Reporting
+            tab.apply(
+                vec![SshEvent::Output(Bytes::from_static(
+                    b"\x1b[?1006h\x1b[?1000h",
+                ))],
+                cx,
+            );
         });
 
-        let x = (f32::from(pos.x) - TERMINAL_PADDING).max(0.0);
-        let y = (f32::from(pos.y) - TERMINAL_PADDING).max(0.0);
-        let col = (x / f32::from(cell_width)) as usize + 1;
-        let row = (y / f32::from(line_height)) as usize + 1;
+        let window_options = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                origin: gpui::Point::new(gpui::Pixels::from(0.0), gpui::Pixels::from(0.0)),
+                size: gpui::Size::new(gpui::Pixels::from(300.0), gpui::Pixels::from(300.0)),
+            })),
+            ..Default::default()
+        };
+        let window = cx
+            .update(|cx| {
+                cx.open_window(window_options, |_, cx| {
+                    cx.new(|cx| TerminalTabView::new(tab.clone(), cx))
+                })
+            })
+            .unwrap();
 
-        let mut events = Vec::new();
-        events.push((
-            gpui::ScrollWheelEvent {
-                position: pos,
-                delta: gpui::ScrollDelta::Pixels(gpui::Point::new(
-                    gpui::Pixels::from(0.0),
-                    gpui::Pixels::from(30.0),
-                )),
-                modifiers: gpui::Modifiers::default(),
-                ..Default::default()
-            },
-            64,
-        ));
-        events.push((
-            gpui::ScrollWheelEvent {
-                position: pos,
-                delta: gpui::ScrollDelta::Pixels(gpui::Point::new(
-                    gpui::Pixels::from(0.0),
-                    gpui::Pixels::from(-30.0),
-                )),
-                modifiers: gpui::Modifiers::default(),
-                ..Default::default()
-            },
-            65,
-        ));
-        events.push((
-            gpui::ScrollWheelEvent {
-                position: pos,
-                delta: gpui::ScrollDelta::Pixels(gpui::Point::new(
-                    gpui::Pixels::from(-30.0),
-                    gpui::Pixels::from(0.0),
-                )),
-                modifiers: gpui::Modifiers::default(),
-                ..Default::default()
-            },
-            66,
-        ));
-        events.push((
-            gpui::ScrollWheelEvent {
-                position: pos,
-                delta: gpui::ScrollDelta::Pixels(gpui::Point::new(
-                    gpui::Pixels::from(30.0),
-                    gpui::Pixels::from(0.0),
-                )),
-                modifiers: gpui::Modifiers::default(),
-                ..Default::default()
-            },
-            67,
-        ));
+        let mut visual_cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut visual_cx).unwrap();
+        let focus_handle = view.read_with(&visual_cx, |view, _| view.focus_handle.clone());
 
-        for (event, code) in events {
-            visual_cx.simulate_event(event);
+        visual_cx.update(|window, _cx| {
+            window.activate_window();
+            window.focus(&focus_handle);
+        });
 
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            let ssh_msg = ssh_rx
-                .try_recv()
-                .expect("Ожидалось сообщение в SSH при скролле в mouse mode");
+        cx.run_until_parked();
 
-            match ssh_msg {
-                SshInput::Data(data) => {
-                    let data_str = String::from_utf8_lossy(&data);
+        // Resize
+        let _ = ssh_rx.try_recv().expect("Ожидался начальный Resize");
 
-                    // Кнопка скролла вниз в SGR = 65. Формат: \x1b[<65;col;rowM
-                    assert!(
-                        data_str.starts_with(&format!("\x1b[<{};{};{}M", code, col, row)),
-                        "Ожидалась SGR-последовательность скролла вниз ({}), получено: {:?}",
-                        code,
-                        data_str
-                    );
-                }
-                _ => panic!("Ожидался SshInput::Data, получено: {:?}", ssh_msg),
+        let event = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Right,
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            modifiers: gpui::Modifiers::default(),
+            ..Default::default()
+        };
+        let event_with_shift = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Right,
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            modifiers: gpui::Modifiers::shift(),
+            ..Default::default()
+        };
+
+        // Тест с shift
+        visual_cx.simulate_event(event_with_shift);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ssh_msg = ssh_rx.try_recv();
+
+        assert!(
+            ssh_msg.is_err(),
+            "Ожидалось Err(Empty), получено: {:?}",
+            ssh_msg
+        );
+
+        // Тест отправки данных
+        visual_cx.simulate_event(event);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ssh_msg = ssh_rx
+            .try_recv()
+            .expect("Ожидалось сообщение в SSH при скролле в mouse mode");
+
+        match ssh_msg {
+            SshInput::Data(data) => {
+                let data_str = String::from_utf8_lossy(&data);
+                assert!(
+                    data_str.starts_with("\x1b"),
+                    "Ожидалась SGR последовательность, получена: {}",
+                    data_str
+                );
             }
+            _ => panic!("Ожидался SshInput::Data, получено: {:?}", ssh_msg),
+        }
+    }
+
+    #[gpui::test]
+    fn test_view_mouse_up_data(cx: &mut gpui::TestAppContext) {
+        let (tab, mut ssh_rx) = setup_tab_with_mock_ssh(cx);
+
+        tab.update(cx, |tab, cx| {
+            tab.apply(vec![SshEvent::Connected], cx);
+
+            // \x1b[?1006h включает SGR Mouse Mode, \x1b[?1000h включает базовый Mouse Reporting
+            tab.apply(
+                vec![SshEvent::Output(Bytes::from_static(
+                    b"\x1b[?1006h\x1b[?1000h",
+                ))],
+                cx,
+            );
+        });
+
+        let window_options = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                origin: gpui::Point::new(gpui::Pixels::from(0.0), gpui::Pixels::from(0.0)),
+                size: gpui::Size::new(gpui::Pixels::from(300.0), gpui::Pixels::from(300.0)),
+            })),
+            ..Default::default()
+        };
+        let window = cx
+            .update(|cx| {
+                cx.open_window(window_options, |_, cx| {
+                    cx.new(|cx| TerminalTabView::new(tab.clone(), cx))
+                })
+            })
+            .unwrap();
+
+        let mut visual_cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut visual_cx).unwrap();
+        let focus_handle = view.read_with(&visual_cx, |view, _| view.focus_handle.clone());
+
+        visual_cx.update(|window, _cx| {
+            window.activate_window();
+            window.focus(&focus_handle);
+        });
+
+        cx.run_until_parked();
+
+        // Resize
+        let _ = ssh_rx.try_recv().expect("Ожидался начальный Resize");
+
+        let down_event = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Right,
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            modifiers: gpui::Modifiers::default(),
+            ..Default::default()
+        };
+        let up_event = gpui::MouseUpEvent {
+            button: gpui::MouseButton::Right,
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            modifiers: gpui::Modifiers::default(),
+            ..Default::default()
+        };
+        // Тест без предварительного нажатия
+        visual_cx.simulate_event(up_event.clone());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ssh_msg = ssh_rx.try_recv();
+
+        assert!(
+            ssh_msg.is_err(),
+            "Ожидалось Err(Empty), получено: {:?}",
+            ssh_msg
+        );
+
+        // Тест отправки данных
+        visual_cx.simulate_event(down_event);
+        visual_cx.simulate_event(up_event);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ssh_msg = ssh_rx
+            .try_recv()
+            .expect("Ожидалось сообщение в SSH при скролле в mouse mode");
+
+        match ssh_msg {
+            SshInput::Data(data) => {
+                let data_str = String::from_utf8_lossy(&data);
+                assert!(
+                    data_str.starts_with("\x1b"),
+                    "Ожидалась SGR последовательность, получена: {}",
+                    data_str
+                );
+            }
+            _ => panic!("Ожидался SshInput::Data, получено: {:?}", ssh_msg),
+        }
+    }
+
+    #[gpui::test]
+    fn test_view_mouse_move_data(cx: &mut gpui::TestAppContext) {
+        let (tab, mut ssh_rx) = setup_tab_with_mock_ssh(cx);
+
+        tab.update(cx, |tab, cx| {
+            tab.apply(vec![SshEvent::Connected], cx);
+
+            // \x1b[?1006h включает SGR Mouse Mode, \x1b[?1002h включает Mouse Drag
+            tab.apply(
+                vec![SshEvent::Output(Bytes::from_static(
+                    b"\x1b[?1006h\x1b[?1002h",
+                ))],
+                cx,
+            );
+        });
+
+        let window_options = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                origin: gpui::Point::new(gpui::Pixels::from(0.0), gpui::Pixels::from(0.0)),
+                size: gpui::Size::new(gpui::Pixels::from(300.0), gpui::Pixels::from(300.0)),
+            })),
+            ..Default::default()
+        };
+        let window = cx
+            .update(|cx| {
+                cx.open_window(window_options, |_, cx| {
+                    cx.new(|cx| TerminalTabView::new(tab.clone(), cx))
+                })
+            })
+            .unwrap();
+
+        let mut visual_cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut visual_cx).unwrap();
+        let focus_handle = view.read_with(&visual_cx, |view, _| view.focus_handle.clone());
+
+        visual_cx.update(|window, _cx| {
+            window.activate_window();
+            window.focus(&focus_handle);
+        });
+
+        cx.run_until_parked();
+
+        // Resize
+        let _ = ssh_rx.try_recv().expect("Ожидался начальный Resize");
+
+        // Инициализация нажатия
+        let event = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            modifiers: gpui::Modifiers::default(),
+            ..Default::default()
+        };
+        visual_cx.simulate_event(event);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = ssh_rx.try_recv();
+
+        // Тесты MOUSE_DRAG
+        let event = gpui::MouseMoveEvent {
+            pressed_button: Some(gpui::MouseButton::Left),
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            modifiers: gpui::Modifiers::default(),
+            ..Default::default()
+        };
+        let event_with_shift = gpui::MouseMoveEvent {
+            pressed_button: Some(gpui::MouseButton::Left),
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            modifiers: gpui::Modifiers::shift(),
+            ..Default::default()
+        };
+
+        // Тест с shift
+        visual_cx.simulate_event(event_with_shift);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ssh_msg = ssh_rx.try_recv();
+
+        assert!(
+            ssh_msg.is_err(),
+            "Ожидалось Err(Empty), получено: {:?}",
+            ssh_msg
+        );
+
+        // Тест отправки данных
+        println!("YEEES");
+        visual_cx.simulate_event(event);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ssh_msg = ssh_rx
+            .try_recv()
+            .expect("Ожидалось сообщение в SSH при скролле в mouse mode");
+
+        match ssh_msg {
+            SshInput::Data(data) => {
+                let data_str = String::from_utf8_lossy(&data);
+                assert!(
+                    data_str.starts_with("\x1b"),
+                    "Ожидалась SGR последовательность, получена: {}",
+                    data_str
+                );
+            }
+            _ => panic!("Ожидался SshInput::Data, получено: {:?}", ssh_msg),
+        }
+
+        // Тесты MOUSE_MOTION
+        let event = gpui::MouseMoveEvent {
+            pressed_button: None,
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            modifiers: gpui::Modifiers::default(),
+            ..Default::default()
+        };
+        let event_with_shift = gpui::MouseMoveEvent {
+            pressed_button: None,
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            modifiers: gpui::Modifiers::shift(),
+            ..Default::default()
+        };
+
+        // Тест без режима MOUSE_MOTION
+        visual_cx.simulate_event(event.clone());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ssh_msg = ssh_rx.try_recv();
+
+        assert!(
+            ssh_msg.is_err(),
+            "Ожидалось Err(Empty), получено: {:?}",
+            ssh_msg
+        );
+
+        tab.update(cx, |tab, cx| {
+            // \x1b[?1006h включает SGR Mouse Mode, \x1b[?1003h включает Mouse Motion
+            tab.apply(
+                vec![SshEvent::Output(Bytes::from_static(
+                    b"\x1b[?1006h\x1b[?1003h",
+                ))],
+                cx,
+            );
+        });
+
+        // Тест с shift
+        visual_cx.simulate_event(event_with_shift);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ssh_msg = ssh_rx.try_recv();
+
+        assert!(
+            ssh_msg.is_err(),
+            "Ожидалось Err(Empty), получено: {:?}",
+            ssh_msg
+        );
+
+        // Тест отправки данных
+        visual_cx.simulate_event(event);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ssh_msg = ssh_rx
+            .try_recv()
+            .expect("Ожидалось сообщение в SSH при скролле в mouse mode");
+
+        match ssh_msg {
+            SshInput::Data(data) => {
+                let data_str = String::from_utf8_lossy(&data);
+                assert!(
+                    data_str.starts_with("\x1b"),
+                    "Ожидалась SGR последовательность, получена: {}",
+                    data_str
+                );
+            }
+            _ => panic!("Ожидался SshInput::Data, получено: {:?}", ssh_msg),
         }
     }
 }

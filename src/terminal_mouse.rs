@@ -7,6 +7,16 @@ pub enum MouseButton {
     Right,
 }
 
+impl MouseButton {
+    pub(crate) fn bit(&self) -> u8 {
+        1 << match self {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum MouseEvent {
     Press(MouseButton),
@@ -24,6 +34,15 @@ fn button_code(button: MouseButton) -> usize {
         MouseButton::Left => 0,
         MouseButton::Middle => 1,
         MouseButton::Right => 2,
+    }
+}
+
+pub(crate) fn button_conv(btn: gpui::MouseButton) -> Option<MouseButton> {
+    match btn {
+        gpui::MouseButton::Left => Some(MouseButton::Left),
+        gpui::MouseButton::Middle => Some(MouseButton::Middle),
+        gpui::MouseButton::Right => Some(MouseButton::Right),
+        _ => None,
     }
 }
 
@@ -127,6 +146,7 @@ pub fn encode(
     row: usize,
     mode: TermMode,
 ) -> Option<Vec<u8>> {
+    println!("{}", should_report(&event, mode));
     if !should_report(&event, mode) {
         return None;
     }
