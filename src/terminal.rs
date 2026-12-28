@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::{
     event::Event,
     grid::{Dimensions, Scroll},
+    index::{Column, Line, Point, Side},
+    selection::{Selection, SelectionType},
     term::TermMode,
     vte::ansi::{CursorStyle, Rgb},
 };
@@ -129,6 +131,7 @@ pub struct TerminalTab {
     pub(crate) scrollbar_drag: Option<f32>,
     pub(crate) scrollbar_hover: bool,
 
+    selecting: bool,
     last_mouse_cell: Option<(usize, usize)>,
     mouse_pressed_mask: u8,
 }
@@ -179,6 +182,7 @@ impl TerminalTab {
             scrollbar_drag: None,
             scrollbar_hover: false,
 
+            selecting: false,
             last_mouse_cell: None,
             mouse_pressed_mask: 0,
         }
@@ -243,6 +247,7 @@ impl TerminalTab {
     fn input(&mut self, request: SshInput, _cx: &mut Context<Self>) {
         if let Some(term) = &mut self.term {
             term.scroll_display(Scroll::Bottom);
+            term.selection = None;
         }
 
         if let Some(tx) = &self.ssh_tx {
@@ -252,7 +257,7 @@ impl TerminalTab {
         }
     }
 
-    /// Преобразует координаты в координаты клетки терминала.
+    /// Преобразует координаты экрана в координаты клетки терминала.
     /// Нумерация от 1, выходные координаты обрезаются по размерам терминала
     fn point_to_cell(
         &self,
@@ -268,6 +273,30 @@ impl TerminalTab {
         row = row.clamp(1, self.term_size.lines);
 
         (col, row)
+    }
+
+    /// Преобразует координаты экрана в координаты клетки терминала с учетом истории.
+    /// Возвращает положение клетки и направление выделения
+    fn get_grid_point_and_size(
+        &self,
+        position: gpui::Point<gpui::Pixels>,
+        origin: gpui::Point<gpui::Pixels>,
+    ) -> (Point, Side) {
+        let (col, row) = self.point_to_cell(position, origin);
+
+        let offset = self.term.as_ref().map_or(0, |t| t.grid().display_offset()) as i32;
+        let (col, row) = (col - 1, row as i32 - 1 - offset);
+        let point = Point::new(Line(row), Column(col));
+
+        let x = (f32::from(position.x - origin.x) / f32::from(self.term_size.cell_width)).max(0.0);
+
+        let side = if x.fract() < 0.5 {
+            Side::Left
+        } else {
+            Side::Right
+        };
+
+        (point, side)
     }
 
     /// Обрабатывает события Scroll с помощью мыши или тачпада,
@@ -361,6 +390,8 @@ impl TerminalTab {
             return;
         };
 
+        self.mouse_pressed_mask |= button.bit();
+
         if !ev.modifiers.shift
             && let Some(term) = self.term.as_ref()
         {
@@ -375,9 +406,24 @@ impl TerminalTab {
                 mode,
             ) {
                 self.input(SshInput::Data(bytes), cx);
-                self.mouse_pressed_mask |= button.bit();
                 return;
             }
+        }
+
+        if button == terminal_mouse::MouseButton::Left {
+            let ty = match ev.click_count {
+                2 => SelectionType::Semantic,
+                n if n >= 3 => SelectionType::Lines,
+                _ => SelectionType::Simple,
+            };
+            let (location, side) = self.get_grid_point_and_size(ev.position, origin);
+
+            if let Some(term) = self.term.as_mut() {
+                term.selection = Some(Selection::new(ty, location, side));
+            };
+
+            self.selecting = true;
+            cx.notify();
         }
     }
 
@@ -400,28 +446,34 @@ impl TerminalTab {
         {
             return;
         }
-        if ev.modifiers.shift {
-            return;
-        }
 
-        if let Some(term) = self.term.as_ref() {
+        if let Some(term) = self.term.as_ref()
+            && !ev.modifiers.shift
+        {
             let mode = *term.mode();
-
             let (col, row) = self.point_to_cell(ev.position, origin);
-            if self.last_mouse_cell == Some((col, row)) {
-                return;
-            }
 
-            if let Some(bytes) = terminal_mouse::encode(
-                terminal_mouse::MouseEvent::Move(pressed_btn),
-                &ev.modifiers,
-                col,
-                row,
-                mode,
-            ) {
+            if self.last_mouse_cell != Some((col, row))
+                && let Some(bytes) = terminal_mouse::encode(
+                    terminal_mouse::MouseEvent::Move(pressed_btn),
+                    &ev.modifiers,
+                    col,
+                    row,
+                    mode,
+                )
+            {
                 self.input(SshInput::Data(bytes), cx);
                 return;
             }
+        }
+
+        if self.selecting && pressed_btn == Some(terminal_mouse::MouseButton::Left) {
+            let (location, side) = self.get_grid_point_and_size(ev.position, origin);
+            if let Some(selection) = self.term.as_mut().and_then(|t| t.selection.as_mut()) {
+                selection.update(location, side);
+                cx.notify();
+            }
+            return;
         }
     }
 
@@ -444,9 +496,6 @@ impl TerminalTab {
             let mode = *term.mode();
 
             let (col, row) = self.point_to_cell(ev.position, origin);
-            if self.last_mouse_cell == Some((col, row)) {
-                return;
-            }
 
             if let Some(bytes) = terminal_mouse::encode(
                 terminal_mouse::MouseEvent::Release(btn),
@@ -456,8 +505,17 @@ impl TerminalTab {
                 mode,
             ) {
                 self.input(SshInput::Data(bytes), cx);
-                return;
             }
+        }
+
+        if self.selecting && btn == terminal_mouse::MouseButton::Left {
+            self.selecting = false;
+            if let Some(term) = self.term.as_mut() {
+                if term.selection.as_ref().map_or(false, |s| s.is_empty()) {
+                    term.selection = None;
+                }
+            }
+            cx.notify();
         }
     }
 
@@ -1456,6 +1514,105 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_view_mouse_selection(cx: &mut gpui::TestAppContext) {
+        let (tab, mut ssh_rx) = setup_tab_with_mock_ssh(cx);
+
+        tab.update(cx, |tab, cx| {
+            tab.apply(vec![SshEvent::Connected], cx);
+        });
+
+        let window_options = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds {
+                origin: gpui::Point::new(gpui::Pixels::from(0.0), gpui::Pixels::from(0.0)),
+                size: gpui::Size::new(gpui::Pixels::from(300.0), gpui::Pixels::from(300.0)),
+            })),
+            ..Default::default()
+        };
+        let window = cx
+            .update(|cx| {
+                cx.open_window(window_options, |_, cx| {
+                    cx.new(|cx| TerminalTabView::new(tab.clone(), cx))
+                })
+            })
+            .unwrap();
+
+        let mut visual_cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let view = window.root(&mut visual_cx).unwrap();
+        let focus_handle = view.read_with(&visual_cx, |view, _| view.focus_handle.clone());
+
+        visual_cx.update(|window, _cx| {
+            window.activate_window();
+            window.focus(&focus_handle);
+        });
+
+        cx.run_until_parked();
+
+        // Resize
+        let _ = ssh_rx.try_recv().expect("Ожидался начальный Resize");
+
+        let event = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            modifiers: gpui::Modifiers::default(),
+            click_count: 2,
+            ..Default::default()
+        };
+
+        // Тест отправки данных
+        visual_cx.simulate_event(event);
+
+        tab.update(cx, |tab, _cx| {
+            let selection = tab.term.as_ref().unwrap().selection.clone();
+            assert_eq!(
+                selection.unwrap().ty,
+                SelectionType::Semantic,
+                "Ожидалось семантическое выделение при 'click_count = 2'"
+            );
+        });
+
+        let event = gpui::MouseMoveEvent {
+            pressed_button: Some(gpui::MouseButton::Left),
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            modifiers: gpui::Modifiers::default(),
+        };
+
+        // Тест отправки данных
+        visual_cx.simulate_event(event);
+
+        tab.update(cx, |tab, _cx| {
+            let selection = tab.term.as_ref().unwrap().selection.clone();
+            assert_eq!(
+                selection.unwrap().ty,
+                SelectionType::Semantic,
+                "Ожидалось семантическое выделение при 'MouseMoveEvent'"
+            );
+        });
+
+        let event = gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: gpui::Point::new(gpui::Pixels::from(100.0), gpui::Pixels::from(100.0)),
+            modifiers: gpui::Modifiers::default(),
+            ..Default::default()
+        };
+
+        // Тест отправки данных
+        visual_cx.simulate_event(event);
+
+        tab.update(cx, |tab, _cx| {
+            let selection = tab.term.as_ref().unwrap().selection.clone();
+            assert!(
+                !tab.selecting,
+                "Ожидалось отсутствие аткивного выделения после 'MouseUpEvent'"
+            );
+            assert_eq!(
+                selection.unwrap().ty,
+                SelectionType::Semantic,
+                "После 'MouseUpEvent' выделения должно было остаться"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn test_view_mouse_down_data(cx: &mut gpui::TestAppContext) {
         let (tab, mut ssh_rx) = setup_tab_with_mock_ssh(cx);
 
@@ -1715,7 +1872,6 @@ mod tests {
         );
 
         // Тест отправки данных
-        println!("YEEES");
         visual_cx.simulate_event(event);
         std::thread::sleep(std::time::Duration::from_millis(200));
         let ssh_msg = ssh_rx

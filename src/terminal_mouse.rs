@@ -1,6 +1,6 @@
 use alacritty_terminal::term::TermMode;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
     Left,
     Middle,
@@ -146,7 +146,6 @@ pub fn encode(
     row: usize,
     mode: TermMode,
 ) -> Option<Vec<u8>> {
-    println!("{}", should_report(&event, mode));
     if !should_report(&event, mode) {
         return None;
     }

@@ -1,6 +1,9 @@
 use alacritty_terminal::{
     grid::Dimensions,
-    term::{self, cell::Flags},
+    term::{
+        self,
+        cell::{Flags, LineLength},
+    },
     vte::ansi::{Color, CursorShape, Rgb},
 };
 use gpui::px;
@@ -129,17 +132,11 @@ struct CellStyle {
 
 impl CellStyle {
     /// Возвращает готовую структуру со стилем клетки
-    fn new_style(cell: &term::cell::Cell, colors: &term::color::Colors) -> Self {
+    fn new_style(cell: &term::cell::Cell, colors: &term::color::Colors, selected: bool) -> Self {
         let f = cell.flags;
         let mut fg = resolve(cell.fg, colors);
         let mut bg = resolve(cell.bg, colors);
 
-        if f.contains(Flags::INVERSE) {
-            std::mem::swap(&mut fg, &mut bg);
-        }
-        if f.contains(Flags::HIDDEN) {
-            fg = bg;
-        }
         if f.contains(Flags::DIM) {
             let m = |a: u8, b: u8| (a as f32 * 0.6 + b as f32 * 0.4) as u8;
             fg = Rgb {
@@ -147,6 +144,14 @@ impl CellStyle {
                 g: m(fg.g, bg.g),
                 b: m(fg.b, bg.b),
             }
+        }
+
+        let should_invert = f.contains(Flags::INVERSE) ^ selected;
+        if should_invert {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if f.contains(Flags::HIDDEN) {
+            fg = bg;
         }
 
         CellStyle {
@@ -224,12 +229,23 @@ pub fn build_layout(
     let content = term.renderable_content();
     let colors = content.colors;
     let display_offset = content.display_offset;
+    let selection_range = term.selection.as_ref().and_then(|s| s.to_range(&term));
 
     let mut grid = vec![Vec::with_capacity(cols); lines];
+    let mut selection_grid = vec![Vec::with_capacity(cols); lines];
     for i_cell in content.display_iter {
         let row = i_cell.point.line.0 + display_offset as i32;
         if row >= 0 && (row as usize) < lines {
+            let is_trailing_blank =
+                i_cell.point.column >= term.grid()[i_cell.point.line].line_length();
+
+            let selected = !is_trailing_blank
+                && selection_range
+                    .as_ref()
+                    .map_or(false, |r| r.contains(i_cell.point));
+
             grid[row as usize].push(i_cell.cell);
+            selection_grid[row as usize].push(selected);
         }
     }
 
@@ -246,7 +262,8 @@ pub fn build_layout(
         let mut batch_start = 0usize;
 
         for (col_ind, cell) in cells.iter().enumerate() {
-            let cell_style = CellStyle::new_style(cell, colors);
+            let selected = selection_grid[row_ind][col_ind];
+            let cell_style = CellStyle::new_style(cell, colors, selected);
 
             // Батчим фон: соседние ячейки одного цвета -> один rect
             if current_bg != Some(cell_style.bg) {
@@ -372,7 +389,7 @@ pub fn build_layout(
                 b: 0xff,
             }));
             let glyph = cell.map(|cell| {
-                let mut cs = CellStyle::new_style(cell, colors);
+                let mut cs = CellStyle::new_style(cell, colors, false);
                 // Инвертируем цвет текста на цвет фона
                 cs.fg = cs.bg;
 
