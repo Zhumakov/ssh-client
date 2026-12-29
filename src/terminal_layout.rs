@@ -1,10 +1,8 @@
 use alacritty_terminal::{
-    grid::Dimensions,
-    term::{
+    grid::Dimensions, selection::SelectionType, term::{
         self,
         cell::{Flags, LineLength},
-    },
-    vte::ansi::{Color, CursorShape, Rgb},
+    }, vte::ansi::{Color, CursorShape, Rgb},
 };
 use gpui::px;
 
@@ -229,7 +227,9 @@ pub fn build_layout(
     let content = term.renderable_content();
     let colors = content.colors;
     let display_offset = content.display_offset;
+
     let selection_range = term.selection.as_ref().and_then(|s| s.to_range(&term));
+    let is_block_selection = term.selection.as_ref().map_or(false, |s| s.ty == SelectionType::Block);
 
     let mut grid = vec![Vec::with_capacity(cols); lines];
     let mut selection_grid = vec![Vec::with_capacity(cols); lines];
@@ -237,7 +237,7 @@ pub fn build_layout(
         let row = i_cell.point.line.0 + display_offset as i32;
         if row >= 0 && (row as usize) < lines {
             let is_trailing_blank =
-                i_cell.point.column >= term.grid()[i_cell.point.line].line_length();
+                i_cell.point.column >= term.grid()[i_cell.point.line].line_length() && !is_block_selection;
 
             let selected = !is_trailing_blank
                 && selection_range
@@ -615,7 +615,7 @@ fn register_terminal_mouse(
                 return;
             }
             window.focus(&focus_handle);
-            tab.update(cx, |tab, cx| tab.handle_mouse_down(ev, bounds.origin, cx));
+            tab.update(cx, |tab, cx| tab.handle_mouse_down(ev, &bounds, cx));
             cx.stop_propagation();
         }
     });
@@ -623,10 +623,10 @@ fn register_terminal_mouse(
     window.on_mouse_event({
         let tab = tab.clone();
         move |ev: &gpui::MouseMoveEvent, phase, _window, cx| {
-            if phase != gpui::DispatchPhase::Bubble || !bounds.contains(&ev.position) {
+            if phase != gpui::DispatchPhase::Bubble {
                 return;
             }
-            tab.update(cx, |tab, cx| tab.handle_mouse_move(ev, bounds.origin, cx))
+            tab.update(cx, |tab, cx| tab.handle_mouse_move(ev, &bounds, cx))
         }
     });
 
@@ -636,7 +636,7 @@ fn register_terminal_mouse(
             if phase != gpui::DispatchPhase::Bubble {
                 return;
             }
-            tab.update(cx, |tab, cx| tab.handle_mouse_up(ev, bounds.origin, cx));
+            tab.update(cx, |tab, cx| tab.handle_mouse_up(ev, &bounds, cx));
         }
     });
 
