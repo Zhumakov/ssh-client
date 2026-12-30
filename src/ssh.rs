@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::{Arc, OnceLock}, time::Duration};
 
 use russh::{
     ChannelMsg,
@@ -8,6 +8,20 @@ use russh::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::known_hosts;
+
+static TOKIO_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn tokio_runtime() -> tokio::runtime::Handle {
+    let runtime = TOKIO_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("ssh-runtime")
+            .build()
+            .expect("Failed to create Tokio runtime")
+    });
+
+    runtime.handle().clone()
+}
 
 #[derive(Debug, Clone)]
 pub enum HostKeyStatus {
@@ -130,9 +144,6 @@ pub struct SshParams {
     pub password: Option<String>,
     pub private_key_path: Option<PathBuf>,
     pub private_key_passphrase: Option<String>,
-
-    pub columns: u32,
-    pub lines: u32,
     pub known_hosts_path: Option<PathBuf>,
 }
 
@@ -263,8 +274,8 @@ async fn run_ssh(
         .request_pty(
             true,
             "xterm-256color",
-            params.columns,
-            params.lines,
+            90,
+            30,
             0,
             0,
             &[],
@@ -279,9 +290,11 @@ async fn run_ssh(
                 let Some(msg) = msg else { break };
                 match msg {
                     ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                        if tx.send(SshEvent::Output(data)).await.is_err() {
+                        if let Err(err) = tx.try_send(SshEvent::Output(data)) {
+                            log::warn!("Не удалось отправить данные Ssh -> UI: {}", err);
                             break;
                         }
+                        println!("Отправили данные");
                     }
                     ChannelMsg::ExitStatus { exit_status } => {
                         let _ = tx.send(SshEvent::ExitStatus(exit_status)).await;
@@ -321,7 +334,6 @@ async fn run_ssh(
     }
 
     let _ = tx.send(SshEvent::Close).await;
-
     Ok(())
 }
 
@@ -329,8 +341,9 @@ pub fn spawn_session(
     params: SshParams,
     tx: mpsc::Sender<SshEvent>,
 ) -> (tokio::task::JoinHandle<()>, mpsc::UnboundedSender<SshInput>) {
+
     let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let task = tokio_runtime().spawn(async move {
         if let Err(err) = run_ssh(params, tx.clone(), &mut stdin_rx).await {
             let _ = tx.send(SshEvent::Error(format!("{err:#}"))).await;
         }
@@ -458,8 +471,6 @@ mod tests {
             password: Some("123".to_string()),
             private_key_path: None,
             private_key_passphrase: None,
-            columns: 80,
-            lines: 24,
             known_hosts_path: Some(known_hosts_path.clone()),
         }
     }
@@ -552,8 +563,6 @@ mod tests {
             password: None,
             private_key_path: None,
             private_key_passphrase: None,
-            columns: 80,
-            lines: 24,
             known_hosts_path: Some(known_hosts_file.clone()),
         };
 
@@ -606,8 +615,6 @@ mod tests {
             password: None,
             private_key_path: None,
             private_key_passphrase: None,
-            columns: 80,
-            lines: 24,
             known_hosts_path: Some(known_hosts_file.clone()),
         };
 

@@ -1265,8 +1265,6 @@ pub fn ensure_session(
         password: None,
         private_key_path: None,
         private_key_passphrase: None,
-        columns: 90,
-        lines: 30,
         known_hosts_path: None,
     };
     let (task, input_tx) = spawn_session(params, tx);
@@ -1280,24 +1278,31 @@ pub fn ensure_session(
     let weak_ref = tab.downgrade();
     window
         .spawn(cx, async move |cx| {
-            while let Some(ev) = rx.recv().await {
-                let mut events_stack = Vec::new();
-                events_stack.push(ev);
+            let tab = weak_ref.clone();
 
-                while let Ok(ev) = rx.try_recv() {
-                    events_stack.push(ev);
+            while let Some(first) = rx.recv().await {
+                println!("Получили задачу из SSH");
+
+                let mut batch = Vec::with_capacity(256);
+                batch.push(first);
+
+                while batch.len() < 256 {
+                    match rx.try_recv() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    }
                 }
 
-                let tab = weak_ref.clone();
-                let ok = cx
-                    .update(move |_window, cx| {
-                        tab.update(cx, |t, cx| t.apply(events_stack, cx)).is_ok()
-                    })
-                    .is_ok();
+                let ok = tab.update(cx, |tab, cx| tab.apply(batch, cx)).is_ok();
+
                 if !ok {
+                    log::warn!("pump: вкладка удалена");
                     break; // Окно закрыто
                 }
             }
+            println!("ВСЕ!");
+
+            tab.update(cx, |tab, _cx| tab.task = None)
         })
         .detach();
 }
